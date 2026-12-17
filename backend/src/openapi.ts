@@ -45,6 +45,11 @@ import {
   payoutAttemptSchema,
   payoutRecoveryStatusSchema,
 } from "./schemas/transactions.schemas.js";
+import { publicProjectSummarySchema } from "./schemas/public-project.schemas.js";
+import {
+  creatorAnalyticsQuerySchema,
+  creatorAnalyticsResponseSchema,
+} from "./schemas/creator-analytics.schemas.js";
 import { SUBMISSION_EXPIRY_MS } from "./services/transaction-recovery.js";
 
 const registry = new OpenAPIRegistry();
@@ -364,6 +369,26 @@ registry.registerPath({
       },
     },
     ...standardErrorResponses({ badRequest: true, notFound: true, badGateway: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/public-summary",
+  summary: "Get a privacy-safe public project summary",
+  description:
+    "Returns an allowlisted share-page summary only for locked projects. " +
+    "Collaborator aliases and allocation basis points are included; wallet addresses, balances, payout history, and private metadata are omitted.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+  },
+  responses: {
+    200: {
+      description: "Allowlisted public project summary",
+      content: { "application/json": { schema: publicProjectSummarySchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
   },
 });
 
@@ -1321,6 +1346,26 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/transactions/creator-analytics",
+  summary: "Get verified creator payout analytics",
+  description:
+    "Requires a JWT minted after signed wallet challenge verification. Project ownership is derived from on-chain state. " +
+    "Aggregates are bounded to 366 days, 366 buckets, and 500 owned projects, use exact PostgreSQL NUMERIC sums, and remain separated by token and payout status. " +
+    "Pending and failed totals are reported separately; time buckets include completed payouts only.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: { query: creatorAnalyticsQuerySchema },
+  responses: {
+    200: {
+      description: "Token-aware creator payout aggregates",
+      content: { "application/json": { schema: creatorAnalyticsResponseSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/transactions/export",
   summary: "Export the authenticated wallet's own transaction history",
   description:
@@ -2025,7 +2070,7 @@ registry.registerComponent("securitySchemes", "bearerAuth", {
   type: "http",
   scheme: "bearer",
   bearerFormat: "JWT",
-  description: "JWT obtained from POST /users/login",
+  description: "JWT obtained from a verified signed-wallet challenge; creator analytics reject address-only legacy tokens.",
 });
 
 registry.registerComponent("securitySchemes", "adminApiKey", {

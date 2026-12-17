@@ -360,6 +360,59 @@ describe("splits routes integration", () => {
     expect(getAccountMock).toHaveBeenCalledWith("GTESTSIMULATOR");
   });
 
+  it("returns only the allowlisted public summary for a locked project", async () => {
+    getAccountMock.mockResolvedValue({ accountId: "GSIM" });
+    simulateTransactionMock
+      .mockResolvedValueOnce({
+        result: {
+          retval: {
+            projectId: "project_1",
+            title: "Project 1",
+            projectType: "music",
+            owner: "GPRIVATEOWNER",
+            token: "CPRIVATETOKEN",
+            collaborators: [
+              { address: "GPRIVATECOLLABORATOR", alias: "Producer", basis_points: 6000 },
+            ],
+            locked: true,
+            totalDistributed: "999999",
+          },
+        },
+      })
+      .mockResolvedValueOnce({ result: { retval: 123 } });
+
+    const response = await request(createApp()).get("/splits/project_1/public-summary").expect(200);
+
+    expect(response.body).toEqual({
+      projectId: "project_1",
+      title: "Project 1",
+      projectType: "music",
+      locked: true,
+      collaborators: [{ alias: "Producer", basisPoints: 6000 }],
+    });
+    expect(response.headers["cache-control"]).toContain("public, max-age=30");
+    expect(JSON.stringify(response.body)).not.toContain("GPRIVATE");
+    expect(JSON.stringify(response.body)).not.toContain("999999");
+  });
+
+  it("does not reveal a public summary for an unlocked project", async () => {
+    getAccountMock.mockResolvedValue({ accountId: "GSIM" });
+    simulateTransactionMock
+      .mockResolvedValueOnce({ result: { retval: { projectId: "project_1", locked: false } } })
+      .mockResolvedValueOnce({ result: { retval: 0 } });
+
+    const response = await request(createApp()).get("/splits/project_1/public-summary").expect(404);
+
+    expect(response.body.message).toBe("Public project summary not found.");
+  });
+
+  it("rejects malformed public-summary project IDs before making RPC calls", async () => {
+    const response = await request(createApp()).get("/splits/not-valid!/public-summary").expect(400);
+
+    expect(response.body.error).toBe("validation_error");
+    expect(simulateTransactionMock).not.toHaveBeenCalled();
+  });
+
   it("rejects a malformed project id with 400 before touching the RPC", async () => {
     const response = await request(createApp()).get("/splits/not-valid!").expect(400);
 

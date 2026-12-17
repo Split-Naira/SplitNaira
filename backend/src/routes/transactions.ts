@@ -32,8 +32,10 @@ import {
   type PayoutAuditContext,
 } from "../services/transaction-recovery.js";
 import { hashIp } from "../middleware/payments-admin.js";
+import { creatorAnalyticsRouter } from "./creator-analytics.js";
 
 export const transactionsRouter = Router();
+transactionsRouter.use("/creator-analytics", creatorAnalyticsRouter);
 
 // Initialize payout history service
 const payoutHistoryService = createPayoutHistoryService();
@@ -410,7 +412,7 @@ transactionsRouter.get("/recipient/:walletAddress", async (req: Request, res: Re
     // Validate wallet address format
     const walletAddressSchema = transactionHistoryQuerySchema.shape.walletAddress;
     const parsed = walletAddressSchema.safeParse(walletAddress);
-    
+
     if (!parsed.success) {
       throw new AppError(
         ErrorType.VALIDATION,

@@ -13,6 +13,7 @@ here, and can be changed per environment without a code deploy.
 | `auth`   | `/users/register`, `/users/login`, `/auth/*`                               | 5 min          | 10            | `RATE_LIMIT_AUTH_WINDOW_MS`, `RATE_LIMIT_AUTH_MAX` |
 | `admin`  | `/splits/admin/*` (payments admin)                                         | 15 min         | 20            | `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_ADMIN_MAX`  |
 | `read`   | `GET /splits`, `GET /users`, `GET /transactions`, `/notifications`, `/api/ledger` | 15 min  | 100           | `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_MAX`        |
+| `analytics` | `GET /transactions/creator-analytics` (verified creator aggregation) | 15 min | 20 | `RATE_LIMIT_ANALYTICS_WINDOW_MS`, `RATE_LIMIT_ANALYTICS_MAX` |
 | `write`  | Non-GET requests to `/splits` and `/users`                                 | 15 min         | 30            | `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_WRITE_MAX`  |
 | `sse`    | `/events` (Server-Sent Events connection rate)                             | 15 min         | 20            | `RATE_LIMIT_WINDOW_MS`, `RATE_LIMIT_SSE_MAX`    |
 

@@ -189,6 +189,7 @@ export const splitsRouter = Router();
 const ctrl = new SplitsController();
 
 splitsRouter.get("/", ctrl.listProjects.bind(ctrl));
+splitsRouter.get("/:projectId/public-summary", ctrl.getPublicSummary.bind(ctrl));
 splitsRouter.get("/:projectId", ctrl.getProject.bind(ctrl));
 /**
  * @openapi

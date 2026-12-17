@@ -29,6 +29,7 @@ export type RateLimitPolicyName =
   | "write"
   | "admin"
   | "auth"
+  | "analytics"
   | "sse";
 
 export interface RateLimitPolicy {
@@ -102,6 +103,13 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     limit: readPositiveInt("RATE_LIMIT_AUTH_MAX", 10),
     env: { windowMs: "RATE_LIMIT_AUTH_WINDOW_MS", limit: "RATE_LIMIT_AUTH_MAX" },
   },
+  analytics: {
+    name: "analytics",
+    description: "Authenticated creator analytics aggregation queries.",
+    windowMs: readPositiveInt("RATE_LIMIT_ANALYTICS_WINDOW_MS", DEFAULT_WINDOW_MS),
+    limit: readPositiveInt("RATE_LIMIT_ANALYTICS_MAX", 20),
+    env: { windowMs: "RATE_LIMIT_ANALYTICS_WINDOW_MS", limit: "RATE_LIMIT_ANALYTICS_MAX" },
+  },
   sse: {
     name: "sse",
     description: "Server-Sent Events connection rate.",
@@ -167,6 +175,9 @@ export const adminLimiter = createLimiter(RATE_LIMIT_POLICIES.admin);
 
 /** Auth / wallet endpoints — strict burst cap against credential stuffing. */
 export const authLimiter = createLimiter(RATE_LIMIT_POLICIES.auth);
+
+/** Stricter budget for database and RPC-backed creator aggregations. */
+export const creatorAnalyticsLimiter = createLimiter(RATE_LIMIT_POLICIES.analytics);
 
 /** SSE connection limiter — protects event stream endpoints. */
 export const sseConnectionLimiter = createLimiter(RATE_LIMIT_POLICIES.sse);
