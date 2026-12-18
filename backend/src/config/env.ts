@@ -29,6 +29,44 @@ const stellarContractIdSchema = z
     "CONTRACT_ID is well-formed but its StrKey checksum does not match. Copy it from the explorer or `stellar contract list` rather than transcribing it — a single wrong character passes a format check and then fails on-chain.",
   );
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function validateStellarEndpointUrl(
+  value: string,
+  key: string,
+  options: { requireHttps: boolean },
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return `${key} must be a valid URL`;
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return `${key} must use http or https`;
+  }
+
+  if (parsed.username || parsed.password) {
+    return `${key} must not include URL credentials`;
+  }
+
+  if (parsed.protocol === "http:") {
+    if (options.requireHttps) {
+      return `${key} must use https in production`;
+    }
+    if (!isLoopbackHostname(parsed.hostname)) {
+      return `${key} may use http only for loopback/local development endpoints`;
+    }
+  }
+
+  return null;
+}
+
 const backendEnvSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
 
@@ -154,6 +192,34 @@ const backendEnvSchema = z.object({
     .url("RENDER_BACKEND_DEPLOY_HOOK_URL must be a valid URL")
     .optional(),
 }).superRefine((data, ctx) => {
+  const requireHttps = data.NODE_ENV === "production";
+
+  const horizonIssue = validateStellarEndpointUrl(data.HORIZON_URL, "HORIZON_URL", { requireHttps });
+  if (horizonIssue) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["HORIZON_URL"], message: horizonIssue });
+  }
+
+  const rpcIssue = validateStellarEndpointUrl(data.SOROBAN_RPC_URL, "SOROBAN_RPC_URL", { requireHttps });
+  if (rpcIssue) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["SOROBAN_RPC_URL"], message: rpcIssue });
+  }
+
+  const backups = data.SOROBAN_RPC_BACKUP_URLS
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+  for (const backup of backups) {
+    const backupIssue = validateStellarEndpointUrl(backup, "SOROBAN_RPC_BACKUP_URLS", { requireHttps });
+    if (backupIssue) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["SOROBAN_RPC_BACKUP_URLS"],
+        message: backupIssue,
+      });
+      break;
+    }
+  }
+
   if (data.NODE_ENV === "production") {
     if (!data.CORS_ORIGIN || data.CORS_ORIGIN.trim().length === 0) {
       ctx.addIssue({

@@ -70,6 +70,13 @@ npm run migration:run
 
 The command reads `DATABASE_URL` plus the same Stellar environment variables used by the backend. CI validates that migrations apply on a clean PostgreSQL database before deployment.
 
+## Stellar Endpoint Security (Issue #1816)
+
+- `HORIZON_URL`, `SOROBAN_RPC_URL`, and `SOROBAN_RPC_BACKUP_URLS` must be valid `https://` URLs in production.
+- HTTP is permitted only for explicit loopback/local development hosts: `localhost`, `127.0.0.1`, or `[::1]`.
+- URL credentials (`user:pass@...`) and unsupported schemes are rejected at startup.
+- If startup fails with an endpoint-validation error, replace remote `http://` values with provider HTTPS URLs (or use loopback only for local dev).
+
 ## Wallet & Payments Admin Controls
 
 `/splits/admin/*` now supports an environment-backed operator control plane for wallet and payout operations.

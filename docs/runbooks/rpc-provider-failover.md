@@ -116,6 +116,8 @@ curl -s -X POST https://soroban-testnet.stellar.org \
 
 A numeric ledger sequence in the response confirms the endpoint is live.
 
+Use `https://` endpoints for production. `http://` is only valid for loopback/local development endpoints (`localhost`, `127.0.0.1`, `[::1]`); remote `http://` URLs are rejected by backend env validation.
+
 ---
 
 ## Related

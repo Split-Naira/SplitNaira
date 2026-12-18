@@ -21,8 +21,17 @@ const GET_TX = {
   FAILED: "FAILED"
 } as const;
 
+function allowsHttpForRpcUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function createSorobanRpcServer(): rpc.Server {
-  const server = new rpc.Server(getEnv().NEXT_PUBLIC_SOROBAN_RPC_URL, { allowHttp: true });
+  const rpcUrl = getEnv().NEXT_PUBLIC_SOROBAN_RPC_URL;
+  const server = new rpc.Server(rpcUrl, { allowHttp: allowsHttpForRpcUrl(rpcUrl) });
   // Issue #1494: validate every JSON-RPC response before the SDK parses it.
   installRpcResponseValidation(server);
   return server;

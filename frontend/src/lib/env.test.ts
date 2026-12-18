@@ -118,6 +118,35 @@ describe("validateEnv()", () => {
     expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_HORIZON_URL/);
   });
 
+  it("rejects remote HTTP Stellar endpoints in production", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "production",
+      NEXT_PUBLIC_SOROBAN_RPC_URL: "http://rpc.example.com",
+    });
+    expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_SOROBAN_RPC_URL.*https in production/);
+  });
+
+  it("rejects credentials in Stellar endpoint URLs", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NEXT_PUBLIC_HORIZON_URL: "https://user:pass@horizon-testnet.stellar.org",
+    });
+    expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_HORIZON_URL.*must not include URL credentials/);
+  });
+
+  it("allows localhost HTTP Stellar endpoints in development", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "development",
+      NEXT_PUBLIC_HORIZON_URL: "http://localhost:8000",
+      NEXT_PUBLIC_SOROBAN_RPC_URL: "http://127.0.0.1:8000/rpc",
+    });
+    const env = validateEnv();
+    expect(env.NEXT_PUBLIC_HORIZON_URL).toBe("http://localhost:8000");
+    expect(env.NEXT_PUBLIC_SOROBAN_RPC_URL).toBe("http://127.0.0.1:8000/rpc");
+  });
+
   it("throws when NEXT_PUBLIC_API_BASE_URL is not a valid URL", () => {
     Object.assign(process.env, {
       ...VALID_ENV,

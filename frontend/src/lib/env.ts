@@ -18,6 +18,52 @@ const contractIdSchema = z.preprocess(
     .default("")
 );
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function validateStellarEndpointUrl(
+  value: string,
+  key: string,
+  options: { requireHttps: boolean },
+): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return `${key} must be a valid URL`;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return `${key} must use http or https`;
+  }
+  if (parsed.username || parsed.password) {
+    return `${key} must not include URL credentials`;
+  }
+  if (parsed.protocol === "http:") {
+    if (options.requireHttps) return `${key} must use https in production`;
+    if (!isLoopbackHostname(parsed.hostname)) {
+      return `${key} may use http only for loopback/local development endpoints`;
+    }
+  }
+  return null;
+}
+
+function stellarEndpointSchema(key: string, example: string, defaultValue: string) {
+  return z
+    .string()
+    .url(`${key} must be a valid URL, e.g. ${example}`)
+    .default(defaultValue)
+    .superRefine((value, ctx) => {
+      const requireHttps = process.env.NODE_ENV === "production";
+      const issue = validateStellarEndpointUrl(value, key, { requireHttps });
+      if (issue) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: issue });
+      }
+    });
+}
+
 /**
  * Schema for all NEXT_PUBLIC_* environment variables consumed by the frontend.
  * Every field has a sensible default so development works out-of-the-box after
@@ -31,27 +77,17 @@ const frontendEnvSchema = z.object({
     })
     .default("testnet"),
 
-  NEXT_PUBLIC_SOROBAN_RPC_URL: z
-    .string()
-    .url(
-      "NEXT_PUBLIC_SOROBAN_RPC_URL must be a valid URL, e.g. https://soroban-testnet.stellar.org"
-    )
-    .refine(
-      (url) => url.startsWith("http://") || url.startsWith("https://"),
-      "Must use http:// or https:// scheme"
-    )
-    .default("https://soroban-testnet.stellar.org"),
+  NEXT_PUBLIC_SOROBAN_RPC_URL: stellarEndpointSchema(
+    "NEXT_PUBLIC_SOROBAN_RPC_URL",
+    "https://soroban-testnet.stellar.org",
+    "https://soroban-testnet.stellar.org",
+  ),
 
-  NEXT_PUBLIC_HORIZON_URL: z
-    .string()
-    .url(
-      "NEXT_PUBLIC_HORIZON_URL must be a valid URL, e.g. https://horizon-testnet.stellar.org"
-    )
-    .refine(
-      (url) => url.startsWith("http://") || url.startsWith("https://"),
-      "Must use http:// or https:// scheme"
-    )
-    .default("https://horizon-testnet.stellar.org"),
+  NEXT_PUBLIC_HORIZON_URL: stellarEndpointSchema(
+    "NEXT_PUBLIC_HORIZON_URL",
+    "https://horizon-testnet.stellar.org",
+    "https://horizon-testnet.stellar.org",
+  ),
 
   NEXT_PUBLIC_API_BASE_URL: z
     .string()

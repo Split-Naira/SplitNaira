@@ -421,6 +421,14 @@ export function loadStellarConfig(): StellarConfig {
   return cachedConfig;
 }
 
+function allowsHttpForRpcUrl(url: string): boolean {
+  try {
+    return new URL(url).protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function getStellarRpcServer(): rpc.Server {
   if (cachedRpcServer) {
     return cachedRpcServer;
@@ -428,7 +436,7 @@ export function getStellarRpcServer(): rpc.Server {
 
   const config = loadStellarConfig();
   const providerUrls = parseRpcProviderUrls(config.sorobanRpcUrl, getEnv().SOROBAN_RPC_BACKUP_URLS);
-  cachedRpcServer = new rpc.Server(config.sorobanRpcUrl, { allowHttp: true });
+  cachedRpcServer = new rpc.Server(config.sorobanRpcUrl, { allowHttp: allowsHttpForRpcUrl(config.sorobanRpcUrl) });
   // Issue #1494: validate every JSON-RPC response before the SDK parses it.
   // Register validation first: malformed/stale responses must never count as a
   // successful provider health check.
