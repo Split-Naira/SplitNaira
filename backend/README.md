@@ -167,3 +167,35 @@ npm test                                # All tests
 - `src/services` - Stellar/Soroban integrations
 - `src/middleware` - Error handling, validation, rate limiting
 - `src/__tests__` - Comprehensive test suites including error scenarios
+
+## Public project summaries and creator analytics
+
+- `GET /splits/:projectId/public-summary` is a public, cacheable endpoint for
+  **locked** projects only. Its strict response allowlist contains the project
+  ID, title, type, lock state, collaborator aliases, and basis-point allocation.
+  It never returns wallet addresses, collaborator account IDs, balances,
+  distribution totals, payout records, or off-chain metadata. Missing and
+  unlocked projects share the same 404 response.
+- `GET /transactions/creator-analytics` requires a bearer token issued by the
+  signed wallet-challenge flow (`POST /auth/wallet/verify`). Legacy/address-only
+  login tokens are not accepted as proof of wallet control. Project ownership
+  is derived from on-chain state; caller-supplied wallet IDs are not accepted.
+- Analytics requests require `startDate` and exclusive `endDate` Unix-second
+  timestamps, are limited to a 366-day range, 366 result buckets, and 500
+  creator-owned projects, and can select day/week/month buckets and an optional
+  token. PostgreSQL aggregates exact
+  `NUMERIC` amounts by token, project, and payout status; completed time buckets
+  exclude pending and failed rows. Portfolio ownership discovery scans at most
+  5,000 contract projects; provide `projectId` to query one owned project if
+  the registry exceeds that cap. Aggregation groups are capped at 10,000 and
+  the database statements have a five-second timeout. Responses are private
+  and `no-store`. Creator-project discovery invalidates public project-list
+  cache entries before checking ownership, so cache staleness cannot preserve
+  analytics access after an ownership transfer.
+- Creator analytics has a separate default limit of 20 requests per 15 minutes,
+  configurable with `RATE_LIMIT_ANALYTICS_MAX` and
+  `RATE_LIMIT_ANALYTICS_WINDOW_MS`. Authenticated aggregates are not stored in
+  the shared public read cache.
+
+The generated OpenAPI document describes both endpoints. Run
+`npm run generate:openapi -w backend` after changing their schemas.

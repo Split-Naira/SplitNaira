@@ -7,6 +7,7 @@ import { TransactionRecord } from "../entities/Transaction.js";
 import { logger } from "./logger.js";
 import { Like, type SelectQueryBuilder } from "typeorm";
 import type { TransactionCursor } from "../lib/keyset-cursor.js";
+import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
 
 export interface PayoutRecord {
   id: string;
@@ -19,6 +20,35 @@ export interface PayoutRecord {
   status: 'pending' | 'completed' | 'failed';
 }
 
+export interface CreatorAnalyticsFilters {
+  projectTokens: Array<{ projectId: string; token: string }>;
+  startDate: number;
+  endDate: number;
+  bucket: "day" | "week" | "month";
+  token?: string;
+}
+
+export interface CreatorAnalyticsResult {
+  totalsByToken: Array<{ token: string; status: PayoutRecord["status"]; amount: string; count: string }>;
+  totalsByProject: Array<{ projectId: string; token: string; status: PayoutRecord["status"]; amount: string; count: string }>;
+  completedPayoutsByBucket: Array<{ bucketStart: string; token: string; amount: string; count: string }>;
+}
+
+/** Bound returned aggregation groups as well as time range and project scope. */
+export const MAX_CREATOR_ANALYTICS_RESULT_GROUPS = 10_000;
+
+function estimateUtcBucketCount(startDate: number, endDate: number, bucket: CreatorAnalyticsFilters["bucket"]): number {
+  const bucketIndex = (timestamp: number) => {
+    const date = new Date(timestamp * 1000);
+    if (bucket === "month") return date.getUTCFullYear() * 12 + date.getUTCMonth();
+    const day = Math.floor(timestamp / 86_400);
+    if (bucket === "day") return day;
+    const mondayOffset = (new Date(day * 86_400_000).getUTCDay() + 6) % 7;
+    return Math.floor((day - mondayOffset) / 7);
+  };
+  return bucketIndex(endDate - 1) - bucketIndex(startDate) + 1;
+}
+
 export interface PayoutHistoryIndex {
   getPayouts(filters?: PayoutFilters): Promise<PayoutRecord[]>;
   getPayoutsWithCount(filters?: PayoutFilters): Promise<{ records: PayoutRecord[]; total: number }>;
@@ -27,6 +57,8 @@ export interface PayoutHistoryIndex {
   getPayoutById(id: string): Promise<PayoutRecord | null>;
   getPayoutByTxHash(txHash: string): Promise<PayoutRecord | null>;
   getPayoutsByRound(roundId: string): Promise<PayoutRecord[]>;
+  /** Exact, bounded PostgreSQL aggregation for verified creator-owned projects. */
+  getCreatorAnalytics(filters: CreatorAnalyticsFilters): Promise<CreatorAnalyticsResult>;
   getPayoutsByRecipient(recipient: string): Promise<PayoutRecord[]>;
   searchPayouts(query: string): Promise<PayoutRecord[]>;
   /**
@@ -226,6 +258,83 @@ export function createPayoutHistoryService(_config?: Partial<PayoutIndexConfig>)
         logger.error("Error fetching payouts by round", { roundId, error });
         throw error;
       }
+    },
+
+    async getCreatorAnalytics(filters) {
+      if (filters.projectTokens.length === 0) {
+        return { totalsByToken: [], totalsByProject: [], completedPayoutsByBucket: [] };
+      }
+
+      const tokenCount = new Set(
+        filters.projectTokens
+          .filter(({ token }) => !filters.token || token === filters.token)
+          .map(({ token }) => token),
+      ).size;
+      const expectedBucketGroups =
+        estimateUtcBucketCount(filters.startDate, filters.endDate, filters.bucket) * tokenCount;
+      if (expectedBucketGroups > MAX_CREATOR_ANALYTICS_RESULT_GROUPS) {
+        const error = new AppError(
+          ErrorType.VALIDATION,
+          ErrorCode.RESOURCE_LIMIT_EXCEEDED,
+          `Analytics scope may return more than ${MAX_CREATOR_ANALYTICS_RESULT_GROUPS} token/bucket groups; narrow the date range or select a token.`,
+        );
+        Object.assign(error, { statusCode: 413 });
+        throw error;
+      }
+
+      const projectIds = filters.projectTokens.map(({ projectId }) => projectId);
+      const projectTokens = filters.projectTokens.map(({ token }) => token);
+      const params = [projectIds, projectTokens, filters.startDate, filters.endDate, filters.bucket, filters.token ?? null];
+      const projectTokenScope = `("roundId", "token") IN (
+        SELECT scoped."roundId", scoped.token
+        FROM unnest($1::varchar[], $2::varchar[]) AS scoped("roundId", token)
+      )`;
+      const dateScope = `"timestamp" >= $3 AND "timestamp" < $4`;
+      const tokenScope = `($6::varchar IS NULL OR "token" = $6)`;
+
+      // Aggregate in Postgres using NUMERIC; amount strings preserve precision
+      // and unlike tokens are never summed together.
+      const dataSource = getDataSource();
+      return dataSource.transaction("REPEATABLE READ", async (manager) => {
+        // Protect the shared DB pool from long-running aggregate scans. All three
+        // results use one snapshot so status/token/project totals are consistent.
+        await manager.query("SET LOCAL statement_timeout = '5000ms'");
+
+        const totalsByToken = await manager.query(
+          `SELECT "token" AS token, "status" AS status,
+                SUM("amount"::numeric)::text AS amount, COUNT(*)::text AS count
+           FROM "transactions"
+          WHERE ${projectTokenScope} AND ${dateScope} AND ${tokenScope}
+          GROUP BY "token", "status"
+          ORDER BY "token", "status"`,
+          params,
+        ) as CreatorAnalyticsResult["totalsByToken"];
+
+        const totalsByProject = await manager.query(
+          `SELECT "roundId" AS "projectId", "token" AS token, "status" AS status,
+                SUM("amount"::numeric)::text AS amount, COUNT(*)::text AS count
+           FROM "transactions"
+          WHERE ${projectTokenScope} AND ${dateScope} AND ${tokenScope}
+          GROUP BY "roundId", "token", "status"
+          ORDER BY "roundId", "token", "status"`,
+          params,
+        ) as CreatorAnalyticsResult["totalsByProject"];
+
+        const completedPayoutsByBucket = await manager.query(
+          `SELECT to_char(
+                  date_trunc($5::text, to_timestamp("timestamp"::double precision) AT TIME ZONE 'UTC'),
+                  'YYYY-MM-DD"T"HH24:MI:SS"Z"'
+                ) AS "bucketStart",
+                "token" AS token, SUM("amount"::numeric)::text AS amount, COUNT(*)::text AS count
+           FROM "transactions"
+          WHERE ${projectTokenScope} AND ${dateScope} AND ${tokenScope} AND "status" = 'completed'
+          GROUP BY date_trunc($5::text, to_timestamp("timestamp"::double precision) AT TIME ZONE 'UTC'), "token"
+          ORDER BY "bucketStart", "token"`,
+          params,
+        ) as CreatorAnalyticsResult["completedPayoutsByBucket"];
+
+        return { totalsByToken, totalsByProject, completedPayoutsByBucket };
+      });
     },
 
     async getPayoutsByRecipient(recipient) {

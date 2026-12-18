@@ -11,7 +11,8 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: JWT obtained from POST /users/login
+      description: JWT obtained from a verified signed-wallet challenge; creator
+        analytics reject address-only legacy tokens.
     adminApiKey:
       type: apiKey
       in: header
@@ -811,6 +812,119 @@ paths:
               example:
                 error: NOT_FOUND
                 message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: INTERNAL_ERROR
+                message: An unexpected error occurred. Please try again later.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "502":
+          description: Upstream RPC or contract error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: BAD_GATEWAY
+                message: The Stellar network RPC call failed. Please retry.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/public-summary:
+    get:
+      summary: Get a privacy-safe public project summary
+      description: Returns an allowlisted share-page summary only for locked projects.
+        Collaborator aliases and allocation basis points are included; wallet
+        addresses, balances, payout history, and private metadata are omitted.
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+      responses:
+        "200":
+          description: Allowlisted public project summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId:
+                    type: string
+                    minLength: 1
+                    maxLength: 32
+                    pattern: ^[a-zA-Z0-9_]+$
+                  title:
+                    type: string
+                    maxLength: 128
+                  projectType:
+                    type: string
+                    maxLength: 32
+                  locked:
+                    type: boolean
+                    enum:
+                      - true
+                  collaborators:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        alias:
+                          type: string
+                          maxLength: 100
+                        basisPoints:
+                          type: integer
+                          minimum: 0
+                          maximum: 10000
+                      required:
+                        - alias
+                        - basisPoints
+                      additionalProperties: false
+                    maxItems: 100
+                required:
+                  - projectId
+                  - title
+                  - projectType
+                  - locked
+                  - collaborators
+                additionalProperties: false
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "429":
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: RATE_LIMIT_EXCEEDED
+                message: Too many requests. Please retry after the rate limit window.
                 requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
         "500":
           description: Internal server error
@@ -3251,6 +3365,219 @@ paths:
               example:
                 error: INTERNAL_ERROR
                 message: An unexpected error occurred. Please try again later.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /transactions/creator-analytics:
+    get:
+      summary: Get verified creator payout analytics
+      description: Requires a JWT minted after signed wallet challenge verification.
+        Project ownership is derived from on-chain state. Aggregates are bounded
+        to 366 days, 366 buckets, and 500 owned projects, use exact PostgreSQL
+        NUMERIC sums, and remain separated by token and payout status. Pending
+        and failed totals are reported separately; time buckets include
+        completed payouts only.
+      tags:
+        - Transactions
+      security:
+        - bearerAuth: []
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+          required: false
+          name: projectId
+          in: query
+        - schema:
+            type: integer
+            minimum: 0
+            exclusiveMinimum: true
+          required: true
+          name: startDate
+          in: query
+        - schema:
+            type: integer
+            minimum: 0
+            exclusiveMinimum: true
+          required: true
+          name: endDate
+          in: query
+        - schema:
+            type: string
+            enum:
+              - day
+              - week
+              - month
+            default: day
+          required: false
+          name: bucket
+          in: query
+        - schema:
+            type: string
+            minLength: 1
+          required: false
+          name: token
+          in: query
+      responses:
+        "200":
+          description: Token-aware creator payout aggregates
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  range:
+                    type: object
+                    properties:
+                      startDate:
+                        type: integer
+                      endDate:
+                        type: integer
+                    required:
+                      - startDate
+                      - endDate
+                    additionalProperties: false
+                  bucket:
+                    type: string
+                    enum:
+                      - day
+                      - week
+                      - month
+                  totalsByToken:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        token:
+                          type: string
+                        status:
+                          type: string
+                          enum:
+                            - pending
+                            - completed
+                            - failed
+                        amount:
+                          type: string
+                        count:
+                          type: string
+                      required:
+                        - token
+                        - status
+                        - amount
+                        - count
+                      additionalProperties: false
+                  totalsByProject:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        projectId:
+                          type: string
+                        token:
+                          type: string
+                        status:
+                          type: string
+                          enum:
+                            - pending
+                            - completed
+                            - failed
+                        amount:
+                          type: string
+                        count:
+                          type: string
+                      required:
+                        - projectId
+                        - token
+                        - status
+                        - amount
+                        - count
+                      additionalProperties: false
+                  completedPayoutsByBucket:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        bucketStart:
+                          type: string
+                          format: date-time
+                        token:
+                          type: string
+                        amount:
+                          type: string
+                        count:
+                          type: string
+                      required:
+                        - bucketStart
+                        - token
+                        - amount
+                        - count
+                      additionalProperties: false
+                  projectCount:
+                    type: integer
+                    minimum: 0
+                required:
+                  - range
+                  - bucket
+                  - totalsByToken
+                  - totalsByProject
+                  - completedPayoutsByBucket
+                  - projectCount
+                additionalProperties: false
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "429":
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: RATE_LIMIT_EXCEEDED
+                message: Too many requests. Please retry after the rate limit window.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: INTERNAL_ERROR
+                message: An unexpected error occurred. Please try again later.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "502":
+          description: Upstream RPC or contract error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: BAD_GATEWAY
+                message: The Stellar network RPC call failed. Please retry.
                 requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
   /transactions/export:
     get:

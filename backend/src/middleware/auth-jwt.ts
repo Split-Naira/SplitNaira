@@ -5,6 +5,8 @@ import { logAuthEvent } from "../services/auth-events.js";
 
 export interface AuthenticatedUser {
   walletAddress: string;
+  /** Set only on tokens minted after signed wallet challenge verification. */
+  walletVerified?: boolean;
   /** `sv` claim of the presented token (0 for tokens issued before it existed). */
   sessionVersion?: number;
 }
@@ -80,8 +82,26 @@ export async function authJwtMiddleware(req: Request, res: Response, next: NextF
     return res.status(401).json({ error: "unauthorized", code: "SESSION_REVOKED", message: "Session has been revoked. Please log in again.", requestId, details: {} });
   }
 
-  req.user = { walletAddress: payload.walletAddress, sessionVersion: tokenVersion };
+  req.user = {
+    walletAddress: payload.walletAddress,
+    sessionVersion: tokenVersion,
+    walletVerified: payload.walletVerified === true,
+  };
   next();
+}
+
+/** Fail closed for routes that require cryptographic wallet ownership proof. */
+export function requireVerifiedWallet(req: Request, res: Response, next: NextFunction) {
+  if (req.user?.walletVerified !== true) {
+    return res.status(401).json({
+      error: "unauthorized",
+      code: "WALLET_VERIFICATION_REQUIRED",
+      message: "Sign in with a verified wallet challenge to access creator analytics.",
+      requestId: res.locals.requestId as string | undefined,
+      details: {},
+    });
+  }
+  return next();
 }
 
 // Narrows the decoded payload before trusting it. verifyToken's return
