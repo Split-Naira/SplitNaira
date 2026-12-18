@@ -9,6 +9,7 @@ import {
   preferenceCategoryForNotification,
   shouldDeliver,
 } from "./notification-preferences.service.js";
+import { sanitizeNotificationMetadata } from "../lib/notification-metadata.js";
 
 /** Postgres unique-violation SQLSTATE. */
 const UNIQUE_VIOLATION = "23505";
@@ -173,6 +174,12 @@ export async function createNotification(
   if (!input.eventKey?.trim()) throw new Error("eventKey is required");
 
   const repository = repo();
+  // Validate metadata before it is persisted (#1749): unknown fields,
+  // credential-like keys and URL-like values never reach the database.
+  const metadata = sanitizeNotificationMetadata(input.metadata, {
+    category: input.category,
+    eventKey: input.eventKey,
+  });
   const entity = repository.create({
     recipient,
     category: input.category,
@@ -182,7 +189,7 @@ export async function createNotification(
     source: input.source,
     resourceType: input.resourceType ?? null,
     resourceId: input.resourceId ?? null,
-    metadata: input.metadata ?? null,
+    metadata: metadata ?? null,
     readAt: null,
     createdAt: input.occurredAt ?? new Date(),
   });
