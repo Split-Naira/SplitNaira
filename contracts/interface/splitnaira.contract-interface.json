@@ -2,7 +2,7 @@
   "schema": "https://splitnaira.dev/schemas/contract-interface.v1.json",
   "schemaVersion": 1,
   "generatedBy": "contracts/scripts/generate-interface.mjs",
-  "sourceHash": "8c610660b113a7e68b17b7c4f1e497a0329b3de627b433870ac4fb220d0ac74e",
+  "sourceHash": "1cda4046ca11d0bcca72897ce2bbb42addc4cb0b64c751775f24141ab9dfd5e5",
   "sources": [
     "contracts/Cargo.toml",
     "contracts/lib.rs",
