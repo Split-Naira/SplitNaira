@@ -23,10 +23,11 @@ export type SorobanReceiptLifecycle =
 export interface TransactionReceipt {
   hash: string;
   lifecycle: SorobanReceiptLifecycle;
-  action: "create" | "deposit" | "distribute" | "lock";
+  action: "create" | "deposit" | "distribute" | "lock" | "claim";
   projectId: string;
   title?: string;
   amount?: string;
+  token?: string;
   round?: number;
   failureReason?: string;
 }
@@ -86,6 +87,17 @@ const ACTION_COPY: Record<TransactionReceipt["action"], ActionCopy> = {
     timeoutSummary: () =>
       "The testnet is experiencing high latency. The lock transaction may still complete on-chain. Please verify on the explorer or try again.",
   },
+  claim: {
+    successTitle: "Claim Successful",
+    confirmingTitle: "Claiming Payout",
+    failedTitle: "Claim Failed",
+    successSummary: (r) =>
+      `Claimed ${r.amount ?? "your payout"} ${r.token ?? "tokens"} from ${r.projectId}.`,
+    confirmingSummary: () => "Waiting for the claim to finalize on ledger.",
+    failedSummary: () => "The claim transaction failed.",
+    timeoutSummary: () =>
+      "The result of this claim is not known yet. Check the explorer before claiming again.",
+  },
 };
 
 const ICONS: Record<TransactionReceipt["action"], ReactElement> = {
@@ -108,6 +120,13 @@ const ICONS: Record<TransactionReceipt["action"], ReactElement> = {
       strokeLinecap="round"
       strokeLinejoin="round"
       d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"
+    />
+  ),
+  claim: (
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M12 4.5v10.5m0 0l-4.5-4.5M12 15l4.5-4.5M4.5 19.5h15"
     />
   ),
   lock: (
@@ -306,7 +325,7 @@ export function TransactionReceiptView({
                 onClick={handleRetry}
                 className="text-[11px] font-medium text-orange-200 hover:text-white underline"
               >
-                Refresh to Retry CTA
+                {receipt.action === "claim" ? "Check claim status" : "Refresh to Retry CTA"}
               </button>
             </div>
           )}

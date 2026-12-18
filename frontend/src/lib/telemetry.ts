@@ -83,18 +83,22 @@ export interface PrivacyAnalyticsEventSchema {
   timestamp: number;
 }
 
+/** `search` ignores `lastIndex`, so the global patterns stay deterministic here. */
+function isPrivacySafeValue(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.search(ADDRESS_PATTERN) === -1 && value.search(EMAIL_PATTERN) === -1;
+  }
+  return typeof value === "number" || typeof value === "boolean";
+}
+
+/** Never throws: malformed or nested payloads are reported as invalid. */
 export function validatePrivacyAnalyticsEvent(event: PrivacyAnalyticsEventSchema): boolean {
-  if (!event.eventName || !event.category || typeof event.timestamp !== "number") {
+  if (!event?.eventName || !event.category || typeof event.timestamp !== "number") {
     return false;
   }
-  for (const value of Object.values(event.properties)) {
-    if (typeof value === "string") {
-      if (ADDRESS_PATTERN.test(value) || EMAIL_PATTERN.test(value)) {
-        return false;
-      }
-    }
-  }
-  return true;
+  const { eventName, category, anonymizedUserId = "", properties } = event;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
+  return [eventName, category, anonymizedUserId, ...Object.values(properties)].every(isPrivacySafeValue);
 }
 
 export function classifyLifecycleError(error: unknown): SplitLifecycleErrorKind {
