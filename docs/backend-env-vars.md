@@ -1,4 +1,4 @@
-﻿# Backend Environment Variables
+# Backend Environment Variables
 
 This document maps each backend environment variable to its owner area, the
 environments it applies to, and whether it is secret or public config. See
@@ -26,6 +26,11 @@ Related docs:
 | SENTRY_SCRUB_WALLET_ADDRESSES         | Backend/Monitoring  | staging, prod (optional)      | Public     | Privacy control for error reports                                                                                                                                       |
 | PAYMENTS_ADMIN_API_KEY                | Backend/Payments    | prod (required), staging      | **Secret** | Protects `/splits/admin` routes; see `secrets.md` for rotation and approval process                                                                                     |
 | PAYMENTS_ADMIN_WRITE_ENABLED          | Backend/Payments    | prod, staging                 | Public     | Kill-switch to freeze admin payout routes without redeploy; changes require team awareness                                                                              |
+| EMAIL_TOKEN_SECRET                    | Backend/Auth        | prod (required)               | **Secret** | Signs email-flow tokens (password reset, invitation, verification, email change). Required in production: at least 32 characters, not a development default, distinct from `JWT_SECRET`. Dev/test falls back to `JWT_SECRET` then `dev-email-secret` |
+| EMAIL_TOKEN_SECRET_PREVIOUS           | Backend/Auth        | prod (optional)               | **Secret** | Prior `EMAIL_TOKEN_SECRET` kept during rotation overlap so outstanding links still verify until they expire |
+| EMAIL_PROVIDER                        | Backend/Auth        | prod (required)               | Public     | Email delivery adapter. `console` (dev/test only), `resend` (production). Unsupported names fail startup |
+| EMAIL_FROM                            | Backend/Auth        | required with `resend`        | Public     | From header for delivered mail (e.g. `SplitNaira <noreply@splitnaira.com>`) |
+| RESEND_API_KEY                        | Backend/Auth        | required with `resend`        | **Secret** | Resend API key used only from environment/secret storage |
 | STRICT_RESPONSE_VALIDATION            | Backend             | dev, staging, prod (optional) | Public     | Defaults `true` in prod                                                                                                                                                 |
 | READ_CACHE_TTL_MS                     | Backend/Performance | dev, staging, prod (optional) | Public     | Cache tuning                                                                                                                                                            |
 | READ_CACHE_MAX_ENTRIES                | Backend/Performance | dev, staging, prod (optional) | Public     | Cache tuning                                                                                                                                                            |

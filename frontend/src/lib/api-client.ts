@@ -550,6 +550,19 @@ export class ApiClient {
     );
   }
 
+  /** Completes the two-step email change; no bearer token — the link proves control. */
+  async confirmEmailChange(token: string): Promise<{ success: boolean; email?: string }> {
+    return this.requestJson<{ success: boolean; email?: string }>(
+      "/auth/email-change/confirm",
+      "Failed to confirm email change",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+    );
+  }
+
   async getNotificationPreferences(): Promise<NotificationPreferences> {
     return this.requestJson<NotificationPreferences>(
       "/notifications/preferences",
