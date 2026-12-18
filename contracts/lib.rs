@@ -10,6 +10,9 @@ use soroban_sdk::{
 const MAX_TITLE_LEN: u32 = 200;
 const MAX_ALIAS_LEN: u32 = 100;
 const PROJECT_ID_BUCKET_SIZE: u32 = 100;
+/// Larger `limit` values are clamped to this for every project list call.
+/// Matches the largest page the backend API accepts.
+const MAX_PROJECT_PAGE_SIZE: u32 = 200;
 
 mod errors;
 mod events;
@@ -1522,6 +1525,7 @@ impl SplitNairaContract {
     /// Reads project IDs from the bucketed index for the requested range.
     /// Falls back to the flat ProjectIds Vec if bucketed index is empty.
     fn get_project_ids_from_buckets(env: &Env, start: u32, limit: u32) -> Vec<Symbol> {
+        let limit = limit.min(MAX_PROJECT_PAGE_SIZE);
         let bucket_count: u32 = env
             .storage()
             .persistent()
