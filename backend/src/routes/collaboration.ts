@@ -8,6 +8,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { z } from "zod";
 import {
   CONFIRMATION_PHRASE,
+  previewProjectDeletion,
   requestProjectDeletion,
   type ProjectFinancialSnapshot,
 } from "../services/collaboration/project-deletion.js";
@@ -82,6 +83,39 @@ collaborationRouter.get(
   withResponseValidation(PermissionsMatrixResponseSchema, (_req, res) => {
     res.status(200).json({ roles: getPermissionsMatrix() });
   }),
+);
+
+/**
+ * Read-only deletion decision (#1728): the server's financial snapshot,
+ * blocking reasons and the exact confirmation phrase. Records no audit event.
+ */
+collaborationRouter.get(
+  "/projects/:projectId/deletion-decision",
+  requireStellarAddress,
+  createProjectPermissionMiddleware("project:delete", resolveRoleContext),
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const projectId = req.params.projectId as string;
+      if (!resolveProjectDeletionSnapshot) {
+        return sendErrorResponse(
+          res,
+          503,
+          "deletion_state_unavailable",
+          "Project financial history could not be verified. Deletion is disabled until authoritative history is available.",
+        );
+      }
+      const snapshot = await resolveProjectDeletionSnapshot(projectId);
+      if (!snapshot || snapshot.projectId !== projectId) {
+        return sendErrorResponse(res, 404, "project_not_found", "Project not found.");
+      }
+      return res.status(200).json({
+        role: res.locals.collaboratorRole,
+        decision: previewProjectDeletion(snapshot),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
 );
 
 const deleteBodySchema = z.object({

@@ -141,4 +141,79 @@ describe("collaboration workflow routes", () => {
     expect(getProjectDeletionAuditLog()[0].actor).toBe(owner);
     expect(getProjectDeletionAuditLog()[0].financial.hasDeposits).toBe(true);
   });
+
+  describe("deletion decision preview (#1728)", () => {
+    it("returns the server snapshot, mode and confirmation phrase without auditing", async () => {
+      const response = await request(createApp())
+        .get("/collaboration/projects/project_1/deletion-decision")
+        .set("X-Stellar-Address", owner)
+        .expect(200);
+
+      expect(response.body.decision).toMatchObject({
+        projectId: "project_1",
+        blocked: false,
+        blockers: [],
+        mode: "soft",
+        requiresConfirmation: true,
+        confirmationPhrase: "DELETE PROJECT",
+      });
+      expect(response.body.decision.snapshot.hasDeposits).toBe(true);
+      expect(getProjectDeletionAuditLog()).toHaveLength(0);
+    });
+
+    it("reports blockers for outstanding balances and pending activity", async () => {
+      setProjectDeletionSnapshotResolver(async (projectId) => ({
+        projectId,
+        hasDeposits: true,
+        hasDistributions: false,
+        hasClaims: false,
+        transactionCount: 2,
+        outstandingBalanceStroops: "5000",
+        pendingActivityCount: 1,
+      }));
+      const response = await request(createApp())
+        .get("/collaboration/projects/project_1/deletion-decision")
+        .set("X-Stellar-Address", owner)
+        .expect(200);
+      expect(response.body.decision.blocked).toBe(true);
+      expect(response.body.decision.mode).toBeNull();
+      expect(response.body.decision.blockers).toHaveLength(2);
+    });
+
+    it("refuses a confirmed delete while blockers remain", async () => {
+      setProjectDeletionSnapshotResolver(async (projectId) => ({
+        projectId,
+        hasDeposits: false,
+        hasDistributions: false,
+        hasClaims: false,
+        transactionCount: 0,
+        outstandingBalanceStroops: "1",
+      }));
+      const response = await request(createApp())
+        .post("/collaboration/projects/project_1/delete")
+        .set("X-Stellar-Address", owner)
+        .send({ confirmed: true, confirmationText: "DELETE PROJECT" })
+        .expect(409);
+      expect(response.body.decision.allowed).toBe(false);
+      expect(response.body.decision.reason).toMatch(/stroops/);
+    });
+
+    it("returns 503 when no authoritative snapshot is available", async () => {
+      setProjectDeletionSnapshotResolver(null);
+      const response = await request(createApp())
+        .get("/collaboration/projects/project_1/deletion-decision")
+        .set("X-Stellar-Address", owner)
+        .expect(503);
+      expect(response.body.error).toBe("deletion_state_unavailable");
+    });
+
+    it("denies collaborators without the delete permission", async () => {
+      await request(createApp())
+        .get("/collaboration/projects/project_1/deletion-decision")
+        .set("X-Stellar-Address", stranger)
+        .expect((res) => {
+          expect([401, 403]).toContain(res.status);
+        });
+    });
+  });
 });

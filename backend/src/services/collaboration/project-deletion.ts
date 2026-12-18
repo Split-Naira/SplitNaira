@@ -12,6 +12,10 @@ export interface ProjectFinancialSnapshot {
   hasClaims: boolean;
   transactionCount: number;
   totalVolumeStroops?: string;
+  /** Funds still held for the project (stroops). Non-zero blocks every deletion mode (#1728). */
+  outstandingBalanceStroops?: string;
+  /** Unsettled deposits/distributions/claims. Non-zero blocks every deletion mode (#1728). */
+  pendingActivityCount?: number;
 }
 
 export type DeletionMode = "hard" | "soft";
@@ -58,6 +62,72 @@ export function hasFinancialHistory(snapshot: ProjectFinancialSnapshot): boolean
 
 export const CONFIRMATION_PHRASE = "DELETE PROJECT";
 
+function hasOutstandingBalance(snapshot: ProjectFinancialSnapshot): boolean {
+  const raw = snapshot.outstandingBalanceStroops;
+  if (raw === undefined) return false;
+  try {
+    return BigInt(raw) > 0n;
+  } catch {
+    // An unparseable balance is not evidence of an empty project.
+    return true;
+  }
+}
+
+/**
+ * Reasons that block deletion outright, regardless of confirmation (#1728).
+ * The client renders these verbatim and never derives its own.
+ */
+export function getDeletionBlockers(snapshot: ProjectFinancialSnapshot): string[] {
+  const blockers: string[] = [];
+  if (hasOutstandingBalance(snapshot)) {
+    blockers.push(
+      `Project still holds ${snapshot.outstandingBalanceStroops} stroops. Distribute or withdraw outstanding funds first.`,
+    );
+  }
+  if ((snapshot.pendingActivityCount ?? 0) > 0) {
+    blockers.push(
+      `${snapshot.pendingActivityCount} pending transaction(s) must settle before the project can be deleted.`,
+    );
+  }
+  return blockers;
+}
+
+export interface DeletionPreview {
+  projectId: string;
+  snapshot: ProjectFinancialSnapshot;
+  blockers: string[];
+  /** Mode a confirmed request would use, or null while blocked. */
+  mode: DeletionMode | null;
+  blocked: boolean;
+  reason: string;
+  requiresConfirmation: boolean;
+  confirmationPhrase: string;
+}
+
+/**
+ * Read-only preview of the deletion decision (#1728). Records no audit event;
+ * the authoritative decision is still made by `requestProjectDeletion`.
+ */
+export function previewProjectDeletion(snapshot: ProjectFinancialSnapshot): DeletionPreview {
+  const blockers = getDeletionBlockers(snapshot);
+  const blocked = blockers.length > 0;
+  const financial = hasFinancialHistory(snapshot);
+  return {
+    projectId: snapshot.projectId,
+    snapshot,
+    blockers,
+    blocked,
+    mode: blocked ? null : financial ? "soft" : "hard",
+    reason: blocked
+      ? "Deletion is blocked until outstanding funds and pending activity are resolved."
+      : financial
+        ? "Project has financial history; it will be soft-deleted and its audit trail retained."
+        : "No financial history; the project can be permanently deleted.",
+    requiresConfirmation: true,
+    confirmationPhrase: CONFIRMATION_PHRASE,
+  };
+}
+
 /**
  * Decide whether deletion is allowed and which mode to use.
  * Hard delete only when there is no financial history AND explicit confirmation.
@@ -68,6 +138,17 @@ export function evaluateProjectDeletion(input: {
   confirmationText?: string;
 }): DeletionDecision {
   const financial = hasFinancialHistory(input.snapshot);
+  const blockers = getDeletionBlockers(input.snapshot);
+
+  if (blockers.length > 0) {
+    return {
+      allowed: false,
+      mode: null,
+      reason: blockers.join(" "),
+      requiresConfirmation: true,
+      confirmationPhrase: CONFIRMATION_PHRASE,
+    };
+  }
 
   if (financial) {
     return {
