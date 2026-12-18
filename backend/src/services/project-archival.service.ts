@@ -138,3 +138,49 @@ export async function assertActionAllowed(
     );
   }
 }
+
+/** Actions still permitted on an archived project (read-only plus claims of already-distributed funds). */
+export const ALLOWED_WHEN_ARCHIVED = ["view", "view_history", "claim"] as const;
+
+/** Actions blocked while a project is archived, exposed so clients can explain them (#1731). */
+export function getBlockedArchivedActions(): ProjectAction[] {
+  return [...BLOCKED_WHEN_ARCHIVED];
+}
+
+/** Every archive/restore event for a project, newest first. */
+export async function listArchivalEvents(projectId: string): Promise<ProjectArchival[]> {
+  return getDataSource()
+    .getRepository(ProjectArchival)
+    .find({
+      where: { projectId: projectId.trim() },
+      order: { archivedAt: "DESC" },
+    });
+}
+
+/**
+ * Current archival status for many projects in one query, keyed by project
+ * id. Projects that were never archived map to `null`; projects whose latest
+ * event was restored map to `null` as well (they are active).
+ */
+export async function getArchivedAtByProject(
+  projectIds: readonly string[],
+): Promise<Map<string, Date | null>> {
+  const ids = [...new Set(projectIds.map((id) => id.trim()).filter(Boolean))];
+  const result = new Map<string, Date | null>(ids.map((id) => [id, null]));
+  if (ids.length === 0) return result;
+
+  const rows = await getDataSource()
+    .getRepository(ProjectArchival)
+    .createQueryBuilder("a")
+    .where("a.projectId IN (:...ids)", { ids })
+    .orderBy("a.archivedAt", "DESC")
+    .getMany();
+
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.projectId)) continue;
+    seen.add(row.projectId);
+    result.set(row.projectId, row.restoredAt === null ? row.archivedAt : null);
+  }
+  return result;
+}

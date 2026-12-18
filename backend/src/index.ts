@@ -9,6 +9,7 @@ import { healthRouter, markStartupComplete, markShuttingDown } from "./routes/he
 import { opsRouter } from "./routes/ops.js";
 import { isMetricsEnabled, metricsRouter } from "./routes/metrics.js";
 import { splitsRouter } from "./routes/splits.js";
+import { projectLifecycleRouter } from "./routes/project-lifecycle.js";
 import { docsRouter } from "./routes/docs.js";
 import { usersRouter } from "./routes/users.js";
 import { authEmailRouter } from "./routes/auth-email.js";
@@ -175,6 +176,7 @@ app.use("/health", healthRouter);
 if (isMetricsEnabled()) {
   app.use("/metrics", metricsRouter);
 }
+app.use("/splits", projectLifecycleRouter);
 app.use("/splits", splitsRouter);
 app.use("/ops", opsRouter);
 app.use("/docs", docsRouter);

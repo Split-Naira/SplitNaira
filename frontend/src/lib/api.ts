@@ -19,10 +19,15 @@ export {
   type ListProjectsParams,
   type SystemStatus,
   type SystemStatusResponse,
-  type OwnershipTransferRecord,
-  type OwnershipAuditEntry,
-  type OwnershipTransferResponse,
-  type PasswordResetConfirmResponse,
+  type ProjectActivityItem,
+  type ProjectActivityPage,
+  type ProjectArchivalEvent,
+  type ProjectArchivalState,
+  type ProjectDeletionPreview,
+  type ProjectDeletionDecision,
+  type ProjectDeletionResult,
+  type ProjectExpirationState,
+  type ProjectFinancialSnapshot,
 } from "./api-client";
 
 import {

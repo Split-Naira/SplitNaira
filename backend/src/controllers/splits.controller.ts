@@ -24,7 +24,31 @@ import { deriveParticipantStatuses, type Collaborator } from "../lib/split-lifec
 import { createPayoutHistoryService } from "../services/PayoutHistoryService.js";
 import { logger } from "../services/logger.js";
 import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
-import { publicProjectSummarySchema } from "../schemas/public-project.schemas.js";
+import { getArchivedAtByProject } from "../services/project-archival.service.js";
+
+/**
+ * Archival is an off-chain marker (#1315). A database outage must not hide
+ * on-chain projects, so the status degrades to `undefined` ("unknown") and
+ * clients treat unknown as "not known to be archived" (#1731).
+ */
+async function annotateArchival<T extends Record<string, unknown>>(
+  projects: T[],
+): Promise<Array<T & { archived?: boolean; archivedAt?: string | null }>> {
+  const ids = projects
+    .map((p) => (typeof p.projectId === "string" ? p.projectId : typeof p.project_id === "string" ? p.project_id : null))
+    .filter((id): id is string => id !== null);
+  try {
+    const statuses = await getArchivedAtByProject(ids);
+    return projects.map((p) => {
+      const id = (p.projectId ?? p.project_id) as string | undefined;
+      const archivedAt = id ? statuses.get(id) ?? null : null;
+      return { ...p, archived: archivedAt !== null, archivedAt: archivedAt ? archivedAt.toISOString() : null };
+    });
+  } catch (error) {
+    logger.warn("Project archival status unavailable", { error });
+    return projects;
+  }
+}
 
 export class SplitsController {
   private readonly payoutHistoryService = createPayoutHistoryService();
@@ -67,7 +91,9 @@ export class SplitsController {
 
       // Sequential on purpose: a deterministic RPC call order keeps retries,
       // rate limiting and test fixtures predictable.
-      const projects = await listProjectsService(start, limit, search, type);
+      const projects = await annotateArchival(
+        (await listProjectsService(start, limit, search, type)) as Record<string, unknown>[],
+      );
       const total = await simulateReadOnlyContractCall("get_project_count");
 
       const totalCount = total
@@ -119,8 +145,16 @@ export class SplitsController {
         logger.warn("Participant payment statuses unavailable", { projectId, error });
       }
 
+      let archival: { archived?: boolean; archivedAt?: string | null } = {};
+      try {
+        const archivedAt = (await getArchivedAtByProject([projectId])).get(projectId) ?? null;
+        archival = { archived: archivedAt !== null, archivedAt: archivedAt ? archivedAt.toISOString() : null };
+      } catch (error) {
+        logger.warn("Project archival status unavailable", { projectId, error });
+      }
+
       return res.status(200).json(
-        serializeBigInts({ ...project, participantPaymentStatuses }),
+        serializeBigInts({ ...(project as Record<string, unknown>), ...archival, participantPaymentStatuses }),
       );
     } catch (error) {
       return next(error);

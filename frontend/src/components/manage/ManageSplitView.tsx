@@ -10,7 +10,10 @@ import { Input } from "../Input";
 import { ListSkeleton, ProjectDetailSkeleton } from "../Skeleton";
 import { TransactionReceiptView, type TransactionReceipt } from "../TransactionReceiptView";
 import { ExplorerLink } from "../ExplorerLink";
-import { TransferOwnershipPanel } from "./TransferOwnershipPanel";
+import { useState } from "react";
+import { getExpirationStatus } from "@/lib/project-expiration";
+import { ProjectLifecycleSection } from "../projects/lifecycle/ProjectLifecycleSection";
+import type { LifecycleClient } from "../projects/lifecycle/lifecycle-client";
 
 interface CollaboratorInput {
   id: string;
@@ -51,11 +54,8 @@ interface ManageSplitViewProps {
   // Null for an unsupported network (#1114); the history row falls back to an
   // explicit message instead of rendering an anchor without an href.
   getExplorerUrl: (hash: string, network: string | null) => string | null;
-  /**
-   * Re-reads a project from the server and rejects on failure. Enables the
-   * owner-only ownership transfer flow, which refreshes through it afterwards.
-   */
-  onRefreshProject?: (projectId: string) => Promise<void>;
+  /** Injectable for tests; defaults to the shared API client. */
+  lifecycleClient?: LifecycleClient;
 }
 
 export function ManageSplitView({
@@ -87,8 +87,18 @@ export function ManageSplitView({
   adminStatus,
   receipt,
   getExplorerUrl,
-  onRefreshProject,
+  lifecycleClient,
 }: ManageSplitViewProps) {
+  // Archival status reported by the archive panel (server response). Keyed by
+  // project so a stale answer for another project is never applied.
+  const [archival, setArchival] = useState<{ projectId: string; archived: boolean | null } | null>(null);
+  const isArchived = Boolean(
+    fetchedProject &&
+      ((archival?.projectId === fetchedProject.projectId ? archival.archived : null) ?? fetchedProject.archived) === true,
+  );
+  const isExpired = getExpirationStatus(fetchedProject?.expiresAt) === "expired";
+  const mutationsBlocked = isArchived || isExpired;
+
   return (
     <div className="space-y-10">
       <div className="glass-card rounded-[2.5rem] p-8 md:p-10">
@@ -133,6 +143,16 @@ export function ManageSplitView({
                 <span className="rounded-full bg-white/5 px-3 py-1 text-[10px] font-bold text-muted border border-white/5">
                   {sanitizeText(fetchedProject.projectType)}
                 </span>
+                {isArchived && (
+                  <span data-testid="manage-archived-badge" className="rounded-full border border-amber-400/20 bg-amber-400/10 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-amber-200">
+                    Archived
+                  </span>
+                )}
+                {isExpired && (
+                  <span data-testid="manage-expired-badge" className="rounded-full border border-red-400/20 bg-red-500/10 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-red-300">
+                    Expired
+                  </span>
+                )}
               </div>
               <p className="font-mono text-xs text-muted opacity-60 break-all">{fetchedProject.projectId}</p>
             </div>
@@ -145,7 +165,7 @@ export function ManageSplitView({
               </div>
             ) : (
               <div className="flex flex-wrap gap-2">
-                {isProjectOwner && (
+                {isProjectOwner && !mutationsBlocked && (
                   <>
                     <button
                       type="button"
@@ -177,7 +197,7 @@ export function ManageSplitView({
                     </button>
                   </>
                 )}
-                {canLockProject && (
+                {canLockProject && !mutationsBlocked && (
                   <button
                     type="button"
                     onClick={() => setShowLockModal(true)}
@@ -252,7 +272,7 @@ export function ManageSplitView({
 
             <div className="space-y-6">
               <h3 className="text-xs font-bold uppercase text-muted border-l-2 border-greenBright pl-4">
-                Transparency History
+                Transparency History <span className="ml-2 text-[9px] opacity-60">On-chain</span>
               </h3>
               <div className="relative space-y-4 before:absolute before:left-[19px] before:top-2 before:h-[calc(100%-16px)] before:w-px before:bg-white/10 max-h-[400px] overflow-y-auto pr-2 custom-scrollbar">
                 {isLoadingHistory ? (
@@ -349,7 +369,7 @@ export function ManageSplitView({
                 <button
                   type="button"
                   onClick={() => setShowDepositModal(true)}
-                  disabled={!wallet.connected || sorobanSplitFlowBusy}
+                  disabled={!wallet.connected || sorobanSplitFlowBusy || mutationsBlocked}
                   className="premium-button w-full rounded-2xl bg-goldLight py-6 text-xs font-black uppercase tracking-[0.3em] text-[#0a0a09] shadow-xl shadow-goldLight/20 disabled:opacity-10 disabled:bg-white"
                 >
                   Deposit Funds
@@ -360,12 +380,20 @@ export function ManageSplitView({
                 disabled={
                   Number(fetchedProject.balance) <= 0 ||
                   !wallet.connected ||
-                  sorobanSplitFlowBusy
+                  sorobanSplitFlowBusy ||
+                  mutationsBlocked
                 }
                 className="premium-button w-full rounded-2xl bg-greenBright py-6 text-xs font-black uppercase text-[#0a0a09] shadow-xl"
               >
                 Trigger Distribution
               </button>
+              {mutationsBlocked && (
+                <p className="text-center text-[10px] font-bold uppercase tracking-widest text-amber-300">
+                  {isArchived
+                    ? "Deposits, distributions and edits are blocked while this project is archived"
+                    : "Deposits and distributions are closed because this project has expired"}
+                </p>
+              )}
               {adminStatus?.isPaused && (
                 <div className="rounded-2xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-center">
                   <p className="text-[10px] font-bold uppercase tracking-widest text-amber-300">
@@ -394,17 +422,15 @@ export function ManageSplitView({
             </div>
           </div>
 
-          {onRefreshProject && wallet.connected && (
-            <TransferOwnershipPanel
-              key={fetchedProject.projectId}
-              projectId={fetchedProject.projectId}
-              currentOwner={fetchedProject.owner}
-              requesterAddress={wallet.address ?? null}
-              canTransfer={isProjectOwner}
-              disabled={sorobanSplitFlowBusy}
-              onTransferred={() => onRefreshProject(fetchedProject.projectId)}
-            />
-          )}
+          <ProjectLifecycleSection
+            project={fetchedProject}
+            walletAddress={wallet.connected ? wallet.address : null}
+            onProjectUpdated={onFetchProject}
+            onArchivalStatusChange={(archived) =>
+              setArchival({ projectId: fetchedProject.projectId, archived })
+            }
+            client={lifecycleClient}
+          />
         </div>
       )}
     </div>
