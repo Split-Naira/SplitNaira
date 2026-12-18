@@ -283,7 +283,7 @@ function SettingsForm({ walletAddress }: { walletAddress: string }) {
       if (emailChanged) {
         await requestEmailChange(values.email.trim());
         notes.push(
-          `We sent a confirmation link to ${values.email.trim()}. Your email changes once you confirm it.`,
+          `We sent a confirmation link to ${values.email.trim()}. Your email changes once you confirm it. If it does not arrive, request the change again from this page.`,
         );
       }
       setLoad({ kind: "ready", profile: nextProfile, preferences: nextPreferences });

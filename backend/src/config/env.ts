@@ -101,6 +101,13 @@ const backendEnvSchema = z.object({
     .optional()
     .default("true"),
 
+  // Email-flow token signing (#1736) and delivery provider selection (#1735).
+  EMAIL_TOKEN_SECRET: z.string().optional(),
+  EMAIL_TOKEN_SECRET_PREVIOUS: z.string().optional(),
+  EMAIL_PROVIDER: z.enum(["console", "resend"]).optional(),
+  EMAIL_FROM: z.string().optional(),
+  RESEND_API_KEY: z.string().optional(),
+
   STRICT_RESPONSE_VALIDATION: z
     .enum(["true", "false"])
     .optional()
@@ -248,6 +255,74 @@ const backendEnvSchema = z.object({
           "PAYMENTS_ADMIN_API_KEY is required in production to protect /splits/admin wallet and payment operations.",
       });
     }
+
+    // Email-flow signing secret (#1736): fail closed, separate from JWT_SECRET.
+    const KNOWN_DEV_EMAIL_SECRETS = new Set([
+      "dev-email-secret",
+      "secret",
+      "changeme",
+      "password",
+      "email-token-secret",
+    ]);
+    const emailSecret = data.EMAIL_TOKEN_SECRET?.trim();
+    if (!emailSecret) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["EMAIL_TOKEN_SECRET"],
+        message:
+          "EMAIL_TOKEN_SECRET is required in production. Set a dedicated secret of at least 32 characters, distinct from JWT_SECRET. Rotate via EMAIL_TOKEN_SECRET_PREVIOUS overlap.",
+      });
+    } else if (
+      emailSecret.length < 32 ||
+      KNOWN_DEV_EMAIL_SECRETS.has(emailSecret.toLowerCase()) ||
+      emailSecret.toLowerCase().startsWith("dev-email")
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["EMAIL_TOKEN_SECRET"],
+        message:
+          "EMAIL_TOKEN_SECRET must be at least 32 characters and must not be a known development default.",
+      });
+    } else if (process.env.JWT_SECRET && emailSecret === process.env.JWT_SECRET) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["EMAIL_TOKEN_SECRET"],
+        message:
+          "EMAIL_TOKEN_SECRET must be distinct from JWT_SECRET so email-flow tokens can be rotated independently of API JWTs.",
+      });
+    }
+
+    // Delivery provider (#1735): console is development/test only.
+    if (!data.EMAIL_PROVIDER) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["EMAIL_PROVIDER"],
+        message:
+          'EMAIL_PROVIDER is required in production. Supported: "resend". "console" is development/test only.',
+      });
+    } else if (data.EMAIL_PROVIDER === "console") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["EMAIL_PROVIDER"],
+        message:
+          'EMAIL_PROVIDER=console is not allowed in production. Configure a real delivery provider (e.g. "resend").',
+      });
+    } else if (data.EMAIL_PROVIDER === "resend") {
+      if (!data.RESEND_API_KEY?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["RESEND_API_KEY"],
+          message: "RESEND_API_KEY is required when EMAIL_PROVIDER=resend.",
+        });
+      }
+      if (!data.EMAIL_FROM?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["EMAIL_FROM"],
+          message: "EMAIL_FROM is required when EMAIL_PROVIDER=resend.",
+        });
+      }
+    }
   }
 });
 
@@ -324,6 +399,11 @@ export function printEnvDiagnostics(): void {
     { key: "SENTRY_ENVIRONMENT", required: false },
     { key: "PAYMENTS_ADMIN_API_KEY", required: false },
     { key: "PAYMENTS_ADMIN_WRITE_ENABLED", required: false },
+    { key: "EMAIL_TOKEN_SECRET", required: false },
+    { key: "EMAIL_TOKEN_SECRET_PREVIOUS", required: false },
+    { key: "EMAIL_PROVIDER", required: false },
+    { key: "EMAIL_FROM", required: false },
+    { key: "RESEND_API_KEY", required: false },
     { key: "STRICT_RESPONSE_VALIDATION", required: false },
     { key: "DATABASE_URL", required: true },
     { key: "HORIZON_URL", required: true },

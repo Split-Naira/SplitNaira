@@ -89,6 +89,10 @@ export async function requestEmailChange(newEmail: string): Promise<{ success: b
   return client.requestEmailChange(newEmail);
 }
 
+export async function confirmEmailChange(token: string): Promise<{ success: boolean; email?: string }> {
+  return client.confirmEmailChange(token);
+}
+
 export async function getNotificationPreferences(): Promise<NotificationPreferences> {
   return client.getNotificationPreferences();
 }
