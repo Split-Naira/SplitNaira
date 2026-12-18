@@ -29,6 +29,11 @@ export interface SplitProject {
   distributionRound: number;
   balance: string;
   participantPaymentStatuses?: ParticipantPaymentStatus[] | null;
+  /** Authoritative off-chain expiry (ISO-8601, UTC). `null` = no expiry; absent = unknown. */
+  expiresAt?: string | null;
+  /** Off-chain archival marker. Absent when the backend could not report it. */
+  archived?: boolean;
+  archivedAt?: string | null;
 }
 
 // Extended type for frontend backward compatibility

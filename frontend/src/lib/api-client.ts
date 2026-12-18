@@ -22,6 +22,8 @@ export class ApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly code?: string,
+    /** Parsed error body, kept so callers can read structured details (e.g. a deletion decision). */
+    public readonly body?: unknown,
   ) {
     super(message);
     this.name = "ApiError";
@@ -184,6 +186,88 @@ export interface WithdrawUnallocatedResponse extends BuildSplitResponse {
   };
 }
 
+// ── Project lifecycle (#1728–#1731) ───────────────────────────────────────────
+
+export interface ProjectActivityItem {
+  id: string;
+  projectId: string;
+  actor: string;
+  action: string;
+  source: "off_chain";
+  occurredAt: string;
+  summary: string;
+  changes: Record<string, unknown> | null;
+}
+
+export interface ProjectActivityPage {
+  items: ProjectActivityItem[];
+  nextCursor: string | null;
+}
+
+export interface ProjectArchivalEvent {
+  id: string;
+  archivedBy: string;
+  archivedAt: string;
+  reason: string | null;
+  restoredBy: string | null;
+  restoredAt: string | null;
+}
+
+export interface ProjectArchivalState {
+  projectId: string;
+  archived: boolean;
+  archivedAt: string | null;
+  archivedBy: string | null;
+  reason: string | null;
+  blockedActions: string[];
+  allowedActions: string[] | null;
+  canArchive: boolean;
+  canRestore: boolean;
+  events: ProjectArchivalEvent[];
+}
+
+export interface ProjectFinancialSnapshot {
+  projectId: string;
+  hasDeposits: boolean;
+  hasDistributions: boolean;
+  hasClaims: boolean;
+  transactionCount: number;
+  totalVolumeStroops?: string;
+  outstandingBalanceStroops?: string;
+  pendingActivityCount?: number;
+}
+
+export interface ProjectDeletionPreview {
+  projectId: string;
+  snapshot: ProjectFinancialSnapshot;
+  blockers: string[];
+  blocked: boolean;
+  mode: "hard" | "soft" | null;
+  reason: string;
+  requiresConfirmation: boolean;
+  confirmationPhrase: string;
+}
+
+export interface ProjectDeletionDecision {
+  allowed: boolean;
+  mode: "hard" | "soft" | null;
+  reason: string;
+  requiresConfirmation: boolean;
+  confirmationPhrase: string;
+}
+
+export interface ProjectDeletionResult {
+  success: boolean;
+  role?: string;
+  decision: ProjectDeletionDecision;
+}
+
+export interface ProjectExpirationState {
+  projectId: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
 export class ApiClient {
   private baseUrl: string;
   private defaultTimeout: number;
@@ -213,7 +297,7 @@ export class ApiClient {
       }
     }
 
-    return new ApiError(status, message, code);
+    return new ApiError(status, message, code, payload ?? undefined);
   }
 
   /**
@@ -497,6 +581,111 @@ export class ApiClient {
     );
   }
 
+  // ── Project lifecycle (#1728–#1731) ───────────────────────────────────────
+  // Every request identifies the wallet via `X-Stellar-Address`; the backend
+  // resolves roles from stored project state, never from the body.
+
+  private walletHeaders(address: string, json = false): Record<string, string> {
+    const headers: Record<string, string> = { "X-Stellar-Address": address };
+    if (json) headers["Content-Type"] = "application/json";
+    return headers;
+  }
+
+  async getProjectActivity(
+    projectId: string,
+    requester: string,
+    options: { cursor?: string | null; limit?: number } = {},
+  ): Promise<ProjectActivityPage> {
+    const query = new URLSearchParams();
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.limit) query.set("limit", String(options.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return this.requestJson<ProjectActivityPage>(
+      `/splits/${encodeURIComponent(projectId)}/activity${suffix}`,
+      "Failed to fetch project activity",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async getProjectArchival(projectId: string, requester: string): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/archival`,
+      "Failed to fetch archival status",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async archiveProject(
+    projectId: string,
+    requester: string,
+    reason?: string,
+  ): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/archive`,
+      "Failed to archive project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  async restoreProject(projectId: string, requester: string): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/restore`,
+      "Failed to restore project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify({}),
+      },
+    );
+  }
+
+  async getProjectDeletionDecision(
+    projectId: string,
+    requester: string,
+  ): Promise<{ role?: string; decision: ProjectDeletionPreview }> {
+    return this.requestJson<{ role?: string; decision: ProjectDeletionPreview }>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/deletion-decision`,
+      "Failed to load deletion decision",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async deleteProject(
+    projectId: string,
+    requester: string,
+    confirmationText: string,
+  ): Promise<ProjectDeletionResult> {
+    return this.requestJson<ProjectDeletionResult>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/delete`,
+      "Failed to delete project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify({ confirmed: true, confirmationText }),
+      },
+    );
+  }
+
+  async updateProjectExpiration(
+    projectId: string,
+    owner: string,
+    expiresAt: string | null,
+  ): Promise<ProjectExpirationState> {
+    return this.requestJson<ProjectExpirationState>(
+      `/splits/${encodeURIComponent(projectId)}/expiration`,
+      "Failed to update project expiration",
+      {
+        method: "PATCH",
+        headers: this.walletHeaders(owner, true),
+        body: JSON.stringify({ owner, expiresAt }),
+      },
+    );
+  }
+
   async getSplit(projectId: string): Promise<SplitProject> {
     const raw = await this.requestJson<Record<string, unknown>>(
       `/splits/${encodeURIComponent(projectId)}`,
@@ -726,6 +915,17 @@ function mapProjectToCamelCase(p: Record<string, unknown>): SplitProject {
     balance: stringFrom(p.balance, "0"),
     totalDistributed: stringFrom(p.totalDistributed ?? p.total_distributed, "0"),
     distributionRound: numberFrom(p.distributionRound ?? p.distribution_round),
+    // Off-chain lifecycle metadata. `undefined` means the backend could not
+    // report it (e.g. database outage); `null` means "none".
+    ...(p.expiresAt === null || typeof p.expiresAt === "string"
+      ? { expiresAt: p.expiresAt as string | null }
+      : {}),
+    ...(typeof p.archived === "boolean"
+      ? {
+          archived: p.archived,
+          archivedAt: typeof p.archivedAt === "string" ? p.archivedAt : null,
+        }
+      : {}),
     collaborators: collaborators.map((c) => ({
       address: stringFrom(c.address),
       alias: stringFrom(c.alias),
