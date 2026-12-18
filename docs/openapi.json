@@ -621,6 +621,106 @@
         ],
         "type": "object"
       },
+      "ProjectArchivalState": {
+        "properties": {
+          "allowedActions": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "archivedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "archivedBy": {
+            "nullable": true,
+            "type": "string"
+          },
+          "blockedActions": {
+            "items": {
+              "enum": [
+                "fund",
+                "edit_collaborators",
+                "distribute",
+                "cancel"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "canArchive": {
+            "type": "boolean"
+          },
+          "canRestore": {
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "properties": {
+                "archivedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "archivedBy": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "restoredAt": {
+                  "format": "date-time",
+                  "nullable": true,
+                  "type": "string"
+                },
+                "restoredBy": {
+                  "nullable": true,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "archivedBy",
+                "archivedAt",
+                "reason",
+                "restoredBy",
+                "restoredAt"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "archived",
+          "archivedAt",
+          "archivedBy",
+          "reason",
+          "blockedActions",
+          "allowedActions",
+          "canArchive",
+          "canRestore",
+          "events"
+        ],
+        "type": "object"
+      },
       "ReadinessComponents": {
         "properties": {
           "contract": {
@@ -1052,6 +1152,202 @@
         "summary": "Verify a wallet signature and issue a JWT",
         "tags": [
           "Auth"
+        ]
+      }
+    },
+    "/collaboration/projects/{projectId}/deletion-decision": {
+      "get": {
+        "description": "Returns the server's financial snapshot, blocking reasons (outstanding balance, pending activity), the deletion mode a confirmed request would use, and the exact confirmation phrase. Records no audit event. Returns 503 when no authoritative financial snapshot is available.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "decision": {
+                      "properties": {
+                        "blocked": {
+                          "type": "boolean"
+                        },
+                        "blockers": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "confirmationPhrase": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "enum": [
+                            "hard",
+                            "soft",
+                            null
+                          ],
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "projectId": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "requiresConfirmation": {
+                          "type": "boolean"
+                        },
+                        "snapshot": {
+                          "properties": {
+                            "hasClaims": {
+                              "type": "boolean"
+                            },
+                            "hasDeposits": {
+                              "type": "boolean"
+                            },
+                            "hasDistributions": {
+                              "type": "boolean"
+                            },
+                            "outstandingBalanceStroops": {
+                              "type": "string"
+                            },
+                            "pendingActivityCount": {
+                              "type": "integer"
+                            },
+                            "projectId": {
+                              "type": "string"
+                            },
+                            "totalVolumeStroops": {
+                              "type": "string"
+                            },
+                            "transactionCount": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "projectId",
+                            "hasDeposits",
+                            "hasDistributions",
+                            "hasClaims",
+                            "transactionCount"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "projectId",
+                        "snapshot",
+                        "blockers",
+                        "blocked",
+                        "mode",
+                        "reason",
+                        "requiresConfirmation",
+                        "confirmationPhrase"
+                      ],
+                      "type": "object"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "decision"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Deletion decision preview"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Preview the project deletion decision",
+        "tags": [
+          "Collaboration"
         ]
       }
     },
@@ -2811,6 +3107,405 @@
         ]
       }
     },
+    "/splits/{projectId}/activity": {
+      "get": {
+        "description": "Paginated, redacted edit history (metadata, collaborators, expiration, archive/restore), newest first. Every item has `source: off_chain`; on-chain events are served by `/splits/{projectId}/history`. Pagination is keyset-based on (createdAt, id), so new rows never shift earlier pages. Credential-like fields (tokens, signatures, secrets, XDR, e-mail) are replaced with `[REDACTED]`.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "action": {
+                            "type": "string"
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "changes": {
+                            "additionalProperties": {
+                              "nullable": true
+                            },
+                            "nullable": true,
+                            "type": "object"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "occurredAt": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "projectId": {
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "off_chain"
+                            ],
+                            "type": "string"
+                          },
+                          "summary": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "projectId",
+                          "actor",
+                          "action",
+                          "source",
+                          "occurredAt",
+                          "summary",
+                          "changes"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Activity page"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Get the project's off-chain activity timeline",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/splits/{projectId}/archival": {
+      "get": {
+        "description": "Current archival status, the actions blocked/allowed while archived, whether the requester may archive or restore, and every archive/restore event. Archival is an off-chain marker; financial history is unaffected.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Get the project's archival status and history",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/splits/{projectId}/archive": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "reason": {
+                    "maxLength": 500,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state after archiving"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "CONFLICT",
+                  "message": "A project with ID \"afrobeats_001\" already exists.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict with existing resource"
+          }
+        },
+        "summary": "Archive a project (owner only)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
     "/splits/{projectId}/claim": {
       "post": {
         "description": "Builds an unsigned XDR allowing a collaborator to claim their allocated share from a project.",
@@ -3492,6 +4187,136 @@
         ]
       }
     },
+    "/splits/{projectId}/expiration": {
+      "patch": {
+        "description": "`expiresAt` is an ISO-8601 instant (send UTC); `null` clears the expiration. It must be in the future and after project creation. Expired projects cannot be reconfigured (410). After expiry, deposits, distributions, claims, locking and metadata/collaborator edits are rejected.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "expiresAt": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "owner": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "expiresAt"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "createdAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "format": "date-time",
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "projectId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "projectId",
+                    "createdAt",
+                    "expiresAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authoritative expiration state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Project has expired"
+          }
+        },
+        "summary": "Set, update or clear the project expiration (owner only)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
     "/splits/{projectId}/history": {
       "get": {
         "description": "Returns paginated on-chain distribution (`round`) and payout (`payment`) events for a project, newest first. Pass the previous response's `nextCursor` back as the `cursor` query parameter to page forward.",
@@ -3912,6 +4737,107 @@
           }
         },
         "summary": "Update project metadata (title/category)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/splits/{projectId}/restore": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state after restoring"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "CONFLICT",
+                  "message": "A project with ID \"afrobeats_001\" already exists.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict with existing resource"
+          }
+        },
+        "summary": "Restore an archived project (owner only)",
         "tags": [
           "Splits"
         ]

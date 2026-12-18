@@ -702,6 +702,211 @@ registry.registerPath({
   },
 });
 
+// ─── Project lifecycle (#1728–#1731) ──────────────────────────────────────────
+//
+// Reads require the X-Stellar-Address of the project owner or a listed
+// collaborator; writes require the on-chain owner. Roles are always resolved
+// from stored project state, never from the request body.
+
+const walletHeader = z.object({
+  "x-stellar-address": z.string().openapi({
+    description: "Verified Stellar wallet address (G…) of the requester.",
+  }),
+});
+
+const archivalEventSchema = z.object({
+  id: z.string(),
+  archivedBy: z.string(),
+  archivedAt: z.string().datetime(),
+  reason: z.string().nullable(),
+  restoredBy: z.string().nullable(),
+  restoredAt: z.string().datetime().nullable(),
+});
+
+const archivalStateSchema = z
+  .object({
+    projectId: z.string(),
+    archived: z.boolean(),
+    archivedAt: z.string().datetime().nullable(),
+    archivedBy: z.string().nullable(),
+    reason: z.string().nullable(),
+    blockedActions: z.array(z.enum(["fund", "edit_collaborators", "distribute", "cancel"])),
+    allowedActions: z.array(z.string()).nullable(),
+    canArchive: z.boolean(),
+    canRestore: z.boolean(),
+    events: z.array(archivalEventSchema),
+  })
+  .openapi("ProjectArchivalState");
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/activity",
+  summary: "Get the project's off-chain activity timeline",
+  description:
+    "Paginated, redacted edit history (metadata, collaborators, expiration, archive/restore), newest first. " +
+    "Every item has `source: off_chain`; on-chain events are served by `/splits/{projectId}/history`. " +
+    "Pagination is keyset-based on (createdAt, id), so new rows never shift earlier pages. " +
+    "Credential-like fields (tokens, signatures, secrets, XDR, e-mail) are replaced with `[REDACTED]`.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    headers: walletHeader,
+    query: z.object({
+      cursor: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(20),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Activity page",
+      content: {
+        "application/json": {
+          schema: z.object({
+            items: z.array(
+              z.object({
+                id: z.string(),
+                projectId: z.string(),
+                actor: z.string(),
+                action: z.string(),
+                source: z.literal("off_chain"),
+                occurredAt: z.string().datetime(),
+                summary: z.string(),
+                changes: z.record(z.string(), z.unknown()).nullable(),
+              }),
+            ),
+            nextCursor: z.string().nullable(),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/archival",
+  summary: "Get the project's archival status and history",
+  description:
+    "Current archival status, the actions blocked/allowed while archived, whether the requester may archive or restore, " +
+    "and every archive/restore event. Archival is an off-chain marker; financial history is unaffected.",
+  tags: ["Splits"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: { description: "Archival state", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/splits/{projectId}/archive",
+  summary: "Archive a project (owner only)",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    headers: walletHeader,
+    body: { content: { "application/json": { schema: z.object({ reason: z.string().max(500).optional() }) } } },
+  },
+  responses: {
+    200: { description: "Archival state after archiving", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, conflict: true }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/splits/{projectId}/restore",
+  summary: "Restore an archived project (owner only)",
+  tags: ["Splits"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: { description: "Archival state after restoring", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, conflict: true }),
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/splits/{projectId}/expiration",
+  summary: "Set, update or clear the project expiration (owner only)",
+  description:
+    "`expiresAt` is an ISO-8601 instant (send UTC); `null` clears the expiration. It must be in the future and after " +
+    "project creation. Expired projects cannot be reconfigured (410). After expiry, deposits, distributions, claims, " +
+    "locking and metadata/collaborator edits are rejected.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ owner: stellarAddressSchema, expiresAt: z.string().datetime().nullable() }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Authoritative expiration state",
+      content: {
+        "application/json": {
+          schema: z.object({
+            projectId: z.string(),
+            createdAt: z.string().datetime(),
+            expiresAt: z.string().datetime().nullable(),
+          }),
+        },
+      },
+    },
+    410: apiErrorResponse("Project has expired"),
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/collaboration/projects/{projectId}/deletion-decision",
+  summary: "Preview the project deletion decision",
+  description:
+    "Returns the server's financial snapshot, blocking reasons (outstanding balance, pending activity), the deletion " +
+    "mode a confirmed request would use, and the exact confirmation phrase. Records no audit event. Returns 503 " +
+    "when no authoritative financial snapshot is available.",
+  tags: ["Collaboration"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: {
+      description: "Deletion decision preview",
+      content: {
+        "application/json": {
+          schema: z.object({
+            role: z.string().optional(),
+            decision: z.object({
+              projectId: z.string(),
+              snapshot: z.object({
+                projectId: z.string(),
+                hasDeposits: z.boolean(),
+                hasDistributions: z.boolean(),
+                hasClaims: z.boolean(),
+                transactionCount: z.number().int(),
+                totalVolumeStroops: z.string().optional(),
+                outstandingBalanceStroops: z.string().optional(),
+                pendingActivityCount: z.number().int().optional(),
+              }),
+              blockers: z.array(z.string()),
+              blocked: z.boolean(),
+              mode: z.enum(["hard", "soft"]).nullable(),
+              reason: z.string(),
+              requiresConfirmation: z.boolean(),
+              confirmationPhrase: z.string(),
+            }),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ unauthorized: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
 // ─── Events (Server-Sent Events) ───────────────────────────────────────────────
 //
 // Both endpoints hold the HTTP response open and stream `text/event-stream`

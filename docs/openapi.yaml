@@ -529,6 +529,81 @@ components:
           description: Error details if backfill failed
       required:
         - success
+    ProjectArchivalState:
+      type: object
+      properties:
+        projectId:
+          type: string
+        archived:
+          type: boolean
+        archivedAt:
+          type: string
+          nullable: true
+          format: date-time
+        archivedBy:
+          type: string
+          nullable: true
+        reason:
+          type: string
+          nullable: true
+        blockedActions:
+          type: array
+          items:
+            type: string
+            enum:
+              - fund
+              - edit_collaborators
+              - distribute
+              - cancel
+        allowedActions:
+          type: array
+          nullable: true
+          items:
+            type: string
+        canArchive:
+          type: boolean
+        canRestore:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              archivedBy:
+                type: string
+              archivedAt:
+                type: string
+                format: date-time
+              reason:
+                type: string
+                nullable: true
+              restoredBy:
+                type: string
+                nullable: true
+              restoredAt:
+                type: string
+                nullable: true
+                format: date-time
+            required:
+              - id
+              - archivedBy
+              - archivedAt
+              - reason
+              - restoredBy
+              - restoredAt
+      required:
+        - projectId
+        - archived
+        - archivedAt
+        - archivedBy
+        - reason
+        - blockedActions
+        - allowedActions
+        - canArchive
+        - canRestore
+        - events
   parameters: {}
 paths:
   /splits:
@@ -1571,6 +1646,579 @@ paths:
               example:
                 error: BAD_GATEWAY
                 message: The Stellar network RPC call failed. Please retry.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/activity:
+    get:
+      summary: Get the project's off-chain activity timeline
+      description: "Paginated, redacted edit history (metadata, collaborators,
+        expiration, archive/restore), newest first. Every item has `source:
+        off_chain`; on-chain events are served by `/splits/{projectId}/history`.
+        Pagination is keyset-based on (createdAt, id), so new rows never shift
+        earlier pages. Credential-like fields (tokens, signatures, secrets, XDR,
+        e-mail) are replaced with `[REDACTED]`."
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+        - schema:
+            type: string
+          required: false
+          name: cursor
+          in: query
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          required: false
+          name: limit
+          in: query
+        - schema:
+            type: string
+            description: Verified Stellar wallet address (G…) of the requester.
+          required: true
+          description: Verified Stellar wallet address (G…) of the requester.
+          name: x-stellar-address
+          in: header
+      responses:
+        "200":
+          description: Activity page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        projectId:
+                          type: string
+                        actor:
+                          type: string
+                        action:
+                          type: string
+                        source:
+                          type: string
+                          enum:
+                            - off_chain
+                        occurredAt:
+                          type: string
+                          format: date-time
+                        summary:
+                          type: string
+                        changes:
+                          type: object
+                          nullable: true
+                          additionalProperties:
+                            nullable: true
+                      required:
+                        - id
+                        - projectId
+                        - actor
+                        - action
+                        - source
+                        - occurredAt
+                        - summary
+                        - changes
+                  nextCursor:
+                    type: string
+                    nullable: true
+                required:
+                  - items
+                  - nextCursor
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "503":
+          description: Service temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: SERVICE_UNAVAILABLE
+                message: The service is temporarily unavailable. Please try again shortly.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/archival:
+    get:
+      summary: Get the project's archival status and history
+      description: Current archival status, the actions blocked/allowed while
+        archived, whether the requester may archive or restore, and every
+        archive/restore event. Archival is an off-chain marker; financial
+        history is unaffected.
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+        - schema:
+            type: string
+            description: Verified Stellar wallet address (G…) of the requester.
+          required: true
+          description: Verified Stellar wallet address (G…) of the requester.
+          name: x-stellar-address
+          in: header
+      responses:
+        "200":
+          description: Archival state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectArchivalState"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "503":
+          description: Service temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: SERVICE_UNAVAILABLE
+                message: The service is temporarily unavailable. Please try again shortly.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/archive:
+    post:
+      summary: Archive a project (owner only)
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+        - schema:
+            type: string
+            description: Verified Stellar wallet address (G…) of the requester.
+          required: true
+          description: Verified Stellar wallet address (G…) of the requester.
+          name: x-stellar-address
+          in: header
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        "200":
+          description: Archival state after archiving
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectArchivalState"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "409":
+          description: Conflict with existing resource
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: CONFLICT
+                message: A project with ID "afrobeats_001" already exists.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/restore:
+    post:
+      summary: Restore an archived project (owner only)
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+        - schema:
+            type: string
+            description: Verified Stellar wallet address (G…) of the requester.
+          required: true
+          description: Verified Stellar wallet address (G…) of the requester.
+          name: x-stellar-address
+          in: header
+      responses:
+        "200":
+          description: Archival state after restoring
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectArchivalState"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "409":
+          description: Conflict with existing resource
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: CONFLICT
+                message: A project with ID "afrobeats_001" already exists.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+  /splits/{projectId}/expiration:
+    patch:
+      summary: Set, update or clear the project expiration (owner only)
+      description: "`expiresAt` is an ISO-8601 instant (send UTC); `null` clears the
+        expiration. It must be in the future and after project creation. Expired
+        projects cannot be reconfigured (410). After expiry, deposits,
+        distributions, claims, locking and metadata/collaborator edits are
+        rejected."
+      tags:
+        - Splits
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                owner:
+                  type: string
+                  minLength: 1
+                expiresAt:
+                  type: string
+                  nullable: true
+                  format: date-time
+              required:
+                - owner
+                - expiresAt
+      responses:
+        "200":
+          description: Authoritative expiration state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId:
+                    type: string
+                  createdAt:
+                    type: string
+                    format: date-time
+                  expiresAt:
+                    type: string
+                    nullable: true
+                    format: date-time
+                required:
+                  - projectId
+                  - createdAt
+                  - expiresAt
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "410":
+          description: Project has expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /collaboration/projects/{projectId}/deletion-decision:
+    get:
+      summary: Preview the project deletion decision
+      description: Returns the server's financial snapshot, blocking reasons
+        (outstanding balance, pending activity), the deletion mode a confirmed
+        request would use, and the exact confirmation phrase. Records no audit
+        event. Returns 503 when no authoritative financial snapshot is
+        available.
+      tags:
+        - Collaboration
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 32
+            pattern: ^[a-zA-Z0-9_]+$
+            example: afrobeats_001
+            description: Project ID
+          required: true
+          description: Project ID
+          name: projectId
+          in: path
+        - schema:
+            type: string
+            description: Verified Stellar wallet address (G…) of the requester.
+          required: true
+          description: Verified Stellar wallet address (G…) of the requester.
+          name: x-stellar-address
+          in: header
+      responses:
+        "200":
+          description: Deletion decision preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  role:
+                    type: string
+                  decision:
+                    type: object
+                    properties:
+                      projectId:
+                        type: string
+                      snapshot:
+                        type: object
+                        properties:
+                          projectId:
+                            type: string
+                          hasDeposits:
+                            type: boolean
+                          hasDistributions:
+                            type: boolean
+                          hasClaims:
+                            type: boolean
+                          transactionCount:
+                            type: integer
+                          totalVolumeStroops:
+                            type: string
+                          outstandingBalanceStroops:
+                            type: string
+                          pendingActivityCount:
+                            type: integer
+                        required:
+                          - projectId
+                          - hasDeposits
+                          - hasDistributions
+                          - hasClaims
+                          - transactionCount
+                      blockers:
+                        type: array
+                        items:
+                          type: string
+                      blocked:
+                        type: boolean
+                      mode:
+                        type: string
+                        nullable: true
+                        enum:
+                          - hard
+                          - soft
+                          - null
+                      reason:
+                        type: string
+                      requiresConfirmation:
+                        type: boolean
+                      confirmationPhrase:
+                        type: string
+                    required:
+                      - projectId
+                      - snapshot
+                      - blockers
+                      - blocked
+                      - mode
+                      - reason
+                      - requiresConfirmation
+                      - confirmationPhrase
+                required:
+                  - decision
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "404":
+          description: Resource not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: NOT_FOUND
+                message: Project afrobeats_001 does not exist.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "503":
+          description: Service temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: SERVICE_UNAVAILABLE
+                message: The service is temporarily unavailable. Please try again shortly.
                 requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
   /events:
     get:
