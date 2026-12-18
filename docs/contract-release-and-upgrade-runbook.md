@@ -32,6 +32,7 @@ This runbook describes the end-to-end release/upgrade path for the `contracts/` 
    - `npm run generate:contract-interface`
    - `npm run generate:contract-types`
    - Review the JSON and generated TypeScript diffs before release sign-off.
+<!-- NOTE: The steps above and the steps below appear to be two versions of the same build procedure. They disagree on the target (wasm32-unknown-unknown vs wasm32v1-none), and the artifact path in both points to wasm32v1-none. The wasm32v1-none steps match the deploy command in section 5, so consider consolidating into one list. -->
 1. `rustup target add wasm32v1-none` (one-time)
 2. `cargo build --release --target wasm32v1-none`
 3. `wasm-bindgen` is not required for Soroban contracts.

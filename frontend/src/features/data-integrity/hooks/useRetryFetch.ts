@@ -9,6 +9,7 @@ export function useRetryFetch(retries = 3) {
       try {
         return await safeFetch(url, options);
       } catch (err) {
+        // NOTE: Every error is retried immediately, with no delay between attempts. Consider adding backoff, and skipping retries for non-transient failures such as 4xx responses.
         lastError = err;
       }
     }

@@ -68,6 +68,7 @@ describe('PaymentsAdminGuard Audit Logging (#826)', () => {
       reasonCategory: 'WRITES_DISABLED',
       callerFingerprint: '192.168.1.1',
     });
+    // NOTE: If an assertion above fails, this cleanup is skipped and ADMIN_WRITES_ENABLED leaks into later tests. Consider moving it to an afterEach() or a try/finally.
     delete process.env.ADMIN_WRITES_ENABLED;
   });
 
