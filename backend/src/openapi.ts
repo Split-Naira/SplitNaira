@@ -37,10 +37,20 @@ import {
 } from "./schemas/user.schemas.js";
 import {
   transactionHistoryQuerySchema,
+  transactionExportQuerySchema,
+  transactionRecipientQuerySchema,
   transactionRecordSchema,
   transactionReceiptSchema,
   transactionHistoryResponseSchema,
+  payoutAttemptSchema,
+  payoutRecoveryStatusSchema,
 } from "./schemas/transactions.schemas.js";
+import { publicProjectSummarySchema } from "./schemas/public-project.schemas.js";
+import {
+  creatorAnalyticsQuerySchema,
+  creatorAnalyticsResponseSchema,
+} from "./schemas/creator-analytics.schemas.js";
+import { SUBMISSION_EXPIRY_MS } from "./services/transaction-recovery.js";
 
 const registry = new OpenAPIRegistry();
 
@@ -359,6 +369,26 @@ registry.registerPath({
       },
     },
     ...standardErrorResponses({ badRequest: true, notFound: true, badGateway: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/public-summary",
+  summary: "Get a privacy-safe public project summary",
+  description:
+    "Returns an allowlisted share-page summary only for locked projects. " +
+    "Collaborator aliases and allocation basis points are included; wallet addresses, balances, payout history, and private metadata are omitted.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+  },
+  responses: {
+    200: {
+      description: "Allowlisted public project summary",
+      content: { "application/json": { schema: publicProjectSummarySchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
   },
 });
 
@@ -694,6 +724,211 @@ registry.registerPath({
         details: { message: "Check cursor and limit parameters." },
       },
     }),
+  },
+});
+
+// ─── Project lifecycle (#1728–#1731) ──────────────────────────────────────────
+//
+// Reads require the X-Stellar-Address of the project owner or a listed
+// collaborator; writes require the on-chain owner. Roles are always resolved
+// from stored project state, never from the request body.
+
+const walletHeader = z.object({
+  "x-stellar-address": z.string().openapi({
+    description: "Verified Stellar wallet address (G…) of the requester.",
+  }),
+});
+
+const archivalEventSchema = z.object({
+  id: z.string(),
+  archivedBy: z.string(),
+  archivedAt: z.string().datetime(),
+  reason: z.string().nullable(),
+  restoredBy: z.string().nullable(),
+  restoredAt: z.string().datetime().nullable(),
+});
+
+const archivalStateSchema = z
+  .object({
+    projectId: z.string(),
+    archived: z.boolean(),
+    archivedAt: z.string().datetime().nullable(),
+    archivedBy: z.string().nullable(),
+    reason: z.string().nullable(),
+    blockedActions: z.array(z.enum(["fund", "edit_collaborators", "distribute", "cancel"])),
+    allowedActions: z.array(z.string()).nullable(),
+    canArchive: z.boolean(),
+    canRestore: z.boolean(),
+    events: z.array(archivalEventSchema),
+  })
+  .openapi("ProjectArchivalState");
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/activity",
+  summary: "Get the project's off-chain activity timeline",
+  description:
+    "Paginated, redacted edit history (metadata, collaborators, expiration, archive/restore), newest first. " +
+    "Every item has `source: off_chain`; on-chain events are served by `/splits/{projectId}/history`. " +
+    "Pagination is keyset-based on (createdAt, id), so new rows never shift earlier pages. " +
+    "Credential-like fields (tokens, signatures, secrets, XDR, e-mail) are replaced with `[REDACTED]`.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    headers: walletHeader,
+    query: z.object({
+      cursor: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(20),
+    }),
+  },
+  responses: {
+    200: {
+      description: "Activity page",
+      content: {
+        "application/json": {
+          schema: z.object({
+            items: z.array(
+              z.object({
+                id: z.string(),
+                projectId: z.string(),
+                actor: z.string(),
+                action: z.string(),
+                source: z.literal("off_chain"),
+                occurredAt: z.string().datetime(),
+                summary: z.string(),
+                changes: z.record(z.string(), z.unknown()).nullable(),
+              }),
+            ),
+            nextCursor: z.string().nullable(),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/archival",
+  summary: "Get the project's archival status and history",
+  description:
+    "Current archival status, the actions blocked/allowed while archived, whether the requester may archive or restore, " +
+    "and every archive/restore event. Archival is an off-chain marker; financial history is unaffected.",
+  tags: ["Splits"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: { description: "Archival state", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/splits/{projectId}/archive",
+  summary: "Archive a project (owner only)",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    headers: walletHeader,
+    body: { content: { "application/json": { schema: z.object({ reason: z.string().max(500).optional() }) } } },
+  },
+  responses: {
+    200: { description: "Archival state after archiving", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, conflict: true }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/splits/{projectId}/restore",
+  summary: "Restore an archived project (owner only)",
+  tags: ["Splits"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: { description: "Archival state after restoring", content: { "application/json": { schema: archivalStateSchema } } },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, conflict: true }),
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/splits/{projectId}/expiration",
+  summary: "Set, update or clear the project expiration (owner only)",
+  description:
+    "`expiresAt` is an ISO-8601 instant (send UTC); `null` clears the expiration. It must be in the future and after " +
+    "project creation. Expired projects cannot be reconfigured (410). After expiry, deposits, distributions, claims, " +
+    "locking and metadata/collaborator edits are rejected.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ owner: stellarAddressSchema, expiresAt: z.string().datetime().nullable() }),
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Authoritative expiration state",
+      content: {
+        "application/json": {
+          schema: z.object({
+            projectId: z.string(),
+            createdAt: z.string().datetime(),
+            expiresAt: z.string().datetime().nullable(),
+          }),
+        },
+      },
+    },
+    410: apiErrorResponse("Project has expired"),
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/collaboration/projects/{projectId}/deletion-decision",
+  summary: "Preview the project deletion decision",
+  description:
+    "Returns the server's financial snapshot, blocking reasons (outstanding balance, pending activity), the deletion " +
+    "mode a confirmed request would use, and the exact confirmation phrase. Records no audit event. Returns 503 " +
+    "when no authoritative financial snapshot is available.",
+  tags: ["Collaboration"],
+  request: { params: z.object({ projectId: exampleProjectIdParam }), headers: walletHeader },
+  responses: {
+    200: {
+      description: "Deletion decision preview",
+      content: {
+        "application/json": {
+          schema: z.object({
+            role: z.string().optional(),
+            decision: z.object({
+              projectId: z.string(),
+              snapshot: z.object({
+                projectId: z.string(),
+                hasDeposits: z.boolean(),
+                hasDistributions: z.boolean(),
+                hasClaims: z.boolean(),
+                transactionCount: z.number().int(),
+                totalVolumeStroops: z.string().optional(),
+                outstandingBalanceStroops: z.string().optional(),
+                pendingActivityCount: z.number().int().optional(),
+              }),
+              blockers: z.array(z.string()),
+              blocked: z.boolean(),
+              mode: z.enum(["hard", "soft"]).nullable(),
+              reason: z.string(),
+              requiresConfirmation: z.boolean(),
+              confirmationPhrase: z.string(),
+            }),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ unauthorized: true, forbidden: true, notFound: true, unavailable: true }),
   },
 });
 
@@ -1034,7 +1269,12 @@ registry.registerPath({
   method: "post",
   path: "/users/login",
   summary: "Log in by wallet address",
-  description: "Authenticates a registered user and returns a JWT bearer token.",
+  description:
+    "Deprecated by the signed wallet challenge flow (Issue #1232): this endpoint authenticates from a public wallet address alone. " +
+    "Returns a JWT for an active registered wallet. Five failed attempts within 15 minutes lock that wallet for 15 minutes. " +
+    "Unknown, inactive, deleted, and locked wallets receive the same 401 response. The existing per-IP limiter may also return 429. " +
+    "Migrate to POST /auth/wallet/challenge followed by POST /auth/wallet/verify.",
+  deprecated: true,
   tags: ["Users"],
   request: {
     body: {
@@ -1054,7 +1294,103 @@ registry.registerPath({
         },
       },
     },
-    ...standardErrorResponses({ badRequest: true, notFound: true, serverError: true }),
+    ...standardErrorResponses({
+      badRequest: true,
+      unauthorized: true,
+      unauthorizedExample: {
+        error: "unauthorized",
+        code: "UNAUTHORIZED",
+        message: "Unable to sign in. Check your details or try again later.",
+        requestId: EXAMPLE_REQUEST_ID,
+        details: {},
+      },
+      serverError: true,
+    }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/auth/wallet/challenge",
+  summary: "Request a signed wallet login challenge",
+  description:
+    "Issues a short-lived, single-use challenge (default 5 minutes, see WALLET_CHALLENGE_TTL_MS) bound to one Stellar account address. " +
+    "The wallet must sign the returned `challenge` string with the Ed25519 key behind the address and submit the base64 signature to " +
+    "POST /auth/wallet/verify. Requesting a new challenge does not invalidate earlier ones; each is single-use.",
+  tags: ["Auth"],
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({ walletAddress: stellarAddressSchema }),
+        },
+      },
+    },
+  },
+  responses: {
+    201: {
+      description: "Challenge issued",
+      content: {
+        "application/json": {
+          schema: z.object({
+            challengeId: z.string().uuid().describe("Pass this to POST /auth/wallet/verify"),
+            walletAddress: z.string(),
+            challenge: z
+              .string()
+              .describe("Exact UTF-8 message the wallet must sign; do not trim or reformat it"),
+            issuedAt: z.iso.datetime(),
+            expiresAt: z.iso.datetime(),
+            expiresInSeconds: z.number().int().positive(),
+            requestId: z.string().optional(),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, rateLimited: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/auth/wallet/verify",
+  summary: "Verify a wallet signature and issue a JWT",
+  description:
+    "Verifies the base64 Ed25519 signature over the exact challenge string against the address the challenge was issued for, then returns " +
+    "a JWT bearer token for an active registered account. Unknown, expired, reused, mismatched, and malformed challenges fail with 401; " +
+    "the signature is verified before the account lookup, and the challenge is consumed exactly once.",
+  tags: ["Auth"],
+  request: {
+    body: {
+      content: {
+        "application/json": {
+          schema: z.object({
+            walletAddress: stellarAddressSchema,
+            challengeId: z.string().uuid(),
+            signature: z
+              .string()
+              .min(1)
+              .max(512)
+              .describe("Base64-encoded 64-byte Ed25519 signature over the challenge string"),
+          }),
+          example: {
+            walletAddress: EXAMPLE_OWNER,
+            challengeId: "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d",
+            signature: "OUq3...base64-encoded-ed25519-signature...==",
+          },
+        },
+      },
+    },
+  },
+  responses: {
+    200: {
+      description: "Signature verified; authenticated user with JWT",
+      content: {
+        "application/json": {
+          schema: userResponseSchema.extend({ token: z.string(), requestId: z.string().optional() }),
+        },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, rateLimited: true, serverError: true }),
   },
 });
 
@@ -1103,6 +1439,30 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "delete",
+  path: "/users/me",
+  summary: "Soft-delete the authenticated user's account",
+  description:
+    "Marks the account deleted rather than removing the row; financial/audit records are untouched. See lib/soft-delete.ts for the retention policy.",
+  tags: ["Users"],
+  security: [{ bearerAuth: [] }],
+  responses: {
+    200: {
+      description: "Account soft-deleted",
+      content: {
+        "application/json": {
+          schema: z.object({
+            walletAddress: z.string(),
+            deletedAt: z.iso.datetime(),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ unauthorized: true, notFound: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
   method: "get",
   path: "/users/{walletAddress}",
   summary: "Get user by wallet address",
@@ -1123,10 +1483,157 @@ registry.registerPath({
 // ─── Transaction Endpoints ────────────────────────────────────────────────────
 
 registry.registerPath({
+  method: "post",
+  path: "/transactions/recovery/attempts",
+  summary: "Register a submitted payout for recovery",
+  description:
+    "Requires a bearer token. The attempt is bound to the authenticated wallet: a client-supplied " +
+    "`sourceAccount` is optional and, when sent, must equal that wallet. The wallet must be the " +
+    "project owner or a collaborator according to on-chain project state; otherwise (including for an " +
+    "unknown project) the response is 403 `payout_project_forbidden`.\n\n" +
+    "Before anything is persisted the metadata is verified against the transaction itself. The envelope " +
+    "comes from `envelopeXdr` (the signed envelope the client submitted) when present, otherwise from " +
+    "Soroban RPC. It must hash to `txHash` under the configured network passphrase, its source must be " +
+    "the authenticated wallet, and it must contain exactly one invocation of a supported payout function " +
+    "(`distribute`, or `claim` paying the same wallet) on the configured contract with `projectId` as " +
+    "the project argument. Stable error codes: `payout_envelope_malformed` (400), " +
+    "`payout_source_mismatch` (403), `payout_transaction_not_found` (404, retry or send `envelopeXdr`), " +
+    "`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, " +
+    "`payout_project_mismatch` and `payout_transaction_failed` (422).\n\n" +
+    "The response is the persisted attempt with `status: \"pending\"` on first registration: " +
+    "acceptance by the network does **not** mean the payout succeeded, so the outcome must be resolved " +
+    "by polling `GET /transactions/recovery/attempts/{txHash}` (a scheduled reconciliation worker also " +
+    "advances pending attempts). Registration is idempotent for the same hash and metadata; " +
+    "re-registering the same hash with different metadata returns 409 `payout_attempt_conflict`.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: payoutAttemptSchema } },
+    },
+  },
+  responses: {
+    200: {
+      description:
+        "Persisted payout attempt. `status` is `pending` on first registration, meaning the on-chain " +
+        "outcome is not known yet; poll the GET endpoint instead of submitting the payout again.",
+      content: { "application/json": { schema: payoutRecoveryStatusSchema } },
+    },
+    403: {
+      description:
+        "`payout_project_forbidden` when the wallet is not on the project (or it does not exist); " +
+        "`payout_source_mismatch` when the transaction or `sourceAccount` belongs to another wallet.",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
+    404: {
+      description:
+        "`payout_transaction_not_found`: no `envelopeXdr` was sent and Soroban RPC does not know the hash yet.",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
+    409: {
+      description:
+        "Transaction hash is already associated with different metadata (`payout_attempt_conflict`). " +
+        "The original attempt is untouched; register a retry only under its own new hash.",
+    },
+    422: {
+      description:
+        "The transaction does not match the metadata or is not a supported payout " +
+        "(`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, " +
+        "`payout_project_mismatch`, `payout_transaction_failed`).",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/transactions/recovery/attempts/{txHash}",
+  summary: "Reconcile a submitted payout",
+  description:
+    "Checks the stored transaction hash against Soroban RPC and updates its persisted recovery status.\n\n" +
+    "Requires a bearer token. Only the wallet the attempt is bound to may read it or trigger " +
+    "reconciliation; for any other wallet the response is the same 404 as for an unknown hash, and no " +
+    "RPC work is done.\n\n" +
+    "Unknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction may still be in flight, " +
+    "so the attempt stays `pending` and this endpoint must be polled. `NOT_FOUND` is never treated as " +
+    "a failure on its own. If the hash is still unknown " +
+    `${SUBMISSION_EXPIRY_MS / 60_000} minutes after \`submittedAt\`, the attempt becomes \`failed\` with ` +
+    "`failureCode: \"transaction_expired\"`; a transaction that can no longer be included may be " +
+    "safely retried under a new hash.\n\n" +
+    "Safe retries: never resubmit while `status` is `pending` — the original transaction may still " +
+    "land, and resubmitting can pay collaborators twice. Only `failed` is final and eligible for a " +
+    "retry. A retry must be a newly built, newly signed transaction with its own hash; hashes are " +
+    "immutable and replaying one fails on-chain. `completed` is final even if a later observation " +
+    "is stale.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: {
+    params: z.object({ txHash: z.string().regex(/^[a-fA-F0-9]{64}$/) }),
+  },
+  responses: {
+    200: {
+      description:
+        "Latest payout recovery status. `pending` means the outcome is unconfirmed (including RPC " +
+        "`NOT_FOUND`): keep polling. `completed` is final. `failed` with `transaction_failed` or " +
+        "`transaction_expired` is final and is the only state where a retry may be safe.",
+      content: { "application/json": { schema: payoutRecoveryStatusSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/transactions/creator-analytics",
+  summary: "Get verified creator payout analytics",
+  description:
+    "Requires a JWT minted after signed wallet challenge verification. Project ownership is derived from on-chain state. " +
+    "Aggregates are bounded to 366 days, 366 buckets, and 500 owned projects, use exact PostgreSQL NUMERIC sums, and remain separated by token and payout status. " +
+    "Pending and failed totals are reported separately; time buckets include completed payouts only.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: { query: creatorAnalyticsQuerySchema },
+  responses: {
+    200: {
+      description: "Token-aware creator payout aggregates",
+      content: { "application/json": { schema: creatorAnalyticsResponseSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/transactions/export",
+  summary: "Export the authenticated wallet's own transaction history",
+  description:
+    "Always scoped to the authenticated wallet from the bearer token, never a request parameter. format=csv (default) streams an injection-safe CSV of the full matching result set, capped at 50,000 rows. format=json returns one limit/offset page.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: { query: transactionExportQuerySchema },
+  responses: {
+    200: {
+      description: "CSV file (format=csv) or a paginated JSON page (format=json)",
+      content: {
+        "application/json": { schema: transactionHistoryResponseSchema },
+        "text/csv": { schema: z.string() },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
   method: "get",
   path: "/transactions/history",
   summary: "Query payout transaction history",
-  description: "Returns paginated payout records with optional wallet, date, and status filters.",
+  description:
+    "Returns payout records with optional wallet, date, and status filters. " +
+    "Use `cursor` with the `nextCursor` from the previous response for stable keyset pagination " +
+    "(recommended for large result sets); `offset` remains supported for backward compatibility. " +
+    "When both are supplied, `cursor` takes precedence. `limit` is capped at 100.",
   tags: ["Transactions"],
   request: { query: transactionHistoryQuerySchema },
   responses: {
@@ -1176,19 +1683,20 @@ registry.registerPath({
   method: "get",
   path: "/transactions/recipient/{walletAddress}",
   summary: "List transactions for a recipient",
-  description: "Returns all payout records sent to the given Stellar wallet address.",
+  description:
+    "Returns payout records sent to the given Stellar wallet address. Supports the same " +
+    "cursor/limit pagination as /transactions/history; the response always includes the wallet address.",
   tags: ["Transactions"],
   request: {
     params: z.object({ walletAddress: z.string().regex(/^G[A-Z2-7]{55}$/) }),
+    query: transactionRecipientQuerySchema,
   },
   responses: {
     200: {
       description: "Recipient transaction list",
       content: {
         "application/json": {
-          schema: z.object({
-            transactions: z.array(transactionRecordSchema),
-            total: z.number().int(),
+          schema: transactionHistoryResponseSchema.extend({
             walletAddress: z.string(),
           }),
         },
@@ -1802,7 +2310,7 @@ registry.registerComponent("securitySchemes", "bearerAuth", {
   type: "http",
   scheme: "bearer",
   bearerFormat: "JWT",
-  description: "JWT obtained from POST /users/login",
+  description: "JWT obtained from a verified signed-wallet challenge; creator analytics reject address-only legacy tokens.",
 });
 
 registry.registerComponent("securitySchemes", "adminApiKey", {

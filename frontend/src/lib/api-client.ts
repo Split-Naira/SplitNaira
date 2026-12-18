@@ -1,9 +1,16 @@
 "use client";
 
 import * as Sentry from "@sentry/nextjs";
-import type { SplitProject, Collaborator } from "./stellar";
+import type {
+  SplitProject,
+  Collaborator,
+  ParticipantPaymentState,
+  ParticipantPaymentStatus,
+} from "./stellar";
 import { getEnv } from "./env";
 import { withRetry } from "./retry";
+import { isIdempotentRequest } from "./retry-policy";
+import { clearSession, getSession } from "./auth-session";
 
 // ── API Error classification ──────────────────────────────────────────────────
 
@@ -16,6 +23,8 @@ export class ApiError extends Error {
     public readonly status: number,
     message: string,
     public readonly code?: string,
+    /** Parsed error body, kept so callers can read structured details (e.g. a deletion decision). */
+    public readonly body?: unknown,
   ) {
     super(message);
     this.name = "ApiError";
@@ -49,6 +58,7 @@ export interface CreateSplitPayload {
   projectType: string;
   token: string;
   collaborators: Array<Collaborator>;
+  expiresAt?: string;
 }
 
 export interface ProjectHistoryItem {
@@ -93,6 +103,62 @@ export interface UnallocatedBalanceState {
 export interface IdempotencyStats {
   conflictsTotal: number;
   replaysTotal: number;
+}
+
+export interface PayoutAttemptMetadata {
+  txHash: string;
+  projectId: string;
+  /** Optional; the backend binds the attempt to the signed-in wallet. */
+  sourceAccount?: string;
+  /** Signed envelope (base64 XDR) so the backend can verify it in flight. */
+  envelopeXdr?: string;
+}
+
+// ── Account settings (#1719) ─────────────────────────────────────────────────
+
+/** `GET/PATCH /users/me` response. */
+export interface AccountProfile {
+  id: string;
+  walletAddress: string;
+  email: string | null;
+  alias: string | null;
+  role: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationPreference {
+  category: string;
+  enabled: boolean;
+}
+
+/** `GET/PUT /notifications/preferences` response. */
+export interface NotificationPreferences {
+  categories: string[];
+  mandatoryCategories: string[];
+  optionalCategories: string[];
+  preferences: NotificationPreference[];
+}
+
+export interface WalletChallenge {
+  challengeId: string;
+  walletAddress: string;
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
+}
+
+export interface PayoutRecoveryStatus {
+  txHash: string;
+  projectId: string;
+  sourceAccount: string;
+  networkPassphrase: string;
+  submittedAt: number;
+  status: "pending" | "completed" | "failed";
+  failureCode: string | null;
+  failureLedger: number | null;
+  lastCheckedAt: number | null;
 }
 
 /**
@@ -159,6 +225,88 @@ export interface WithdrawUnallocatedResponse extends BuildSplitResponse {
   };
 }
 
+// ── Project lifecycle (#1728–#1731) ───────────────────────────────────────────
+
+export interface ProjectActivityItem {
+  id: string;
+  projectId: string;
+  actor: string;
+  action: string;
+  source: "off_chain";
+  occurredAt: string;
+  summary: string;
+  changes: Record<string, unknown> | null;
+}
+
+export interface ProjectActivityPage {
+  items: ProjectActivityItem[];
+  nextCursor: string | null;
+}
+
+export interface ProjectArchivalEvent {
+  id: string;
+  archivedBy: string;
+  archivedAt: string;
+  reason: string | null;
+  restoredBy: string | null;
+  restoredAt: string | null;
+}
+
+export interface ProjectArchivalState {
+  projectId: string;
+  archived: boolean;
+  archivedAt: string | null;
+  archivedBy: string | null;
+  reason: string | null;
+  blockedActions: string[];
+  allowedActions: string[] | null;
+  canArchive: boolean;
+  canRestore: boolean;
+  events: ProjectArchivalEvent[];
+}
+
+export interface ProjectFinancialSnapshot {
+  projectId: string;
+  hasDeposits: boolean;
+  hasDistributions: boolean;
+  hasClaims: boolean;
+  transactionCount: number;
+  totalVolumeStroops?: string;
+  outstandingBalanceStroops?: string;
+  pendingActivityCount?: number;
+}
+
+export interface ProjectDeletionPreview {
+  projectId: string;
+  snapshot: ProjectFinancialSnapshot;
+  blockers: string[];
+  blocked: boolean;
+  mode: "hard" | "soft" | null;
+  reason: string;
+  requiresConfirmation: boolean;
+  confirmationPhrase: string;
+}
+
+export interface ProjectDeletionDecision {
+  allowed: boolean;
+  mode: "hard" | "soft" | null;
+  reason: string;
+  requiresConfirmation: boolean;
+  confirmationPhrase: string;
+}
+
+export interface ProjectDeletionResult {
+  success: boolean;
+  role?: string;
+  decision: ProjectDeletionDecision;
+}
+
+export interface ProjectExpirationState {
+  projectId: string;
+  createdAt: string;
+  expiresAt: string | null;
+}
+
 export class ApiClient {
   private baseUrl: string;
   private defaultTimeout: number;
@@ -188,7 +336,7 @@ export class ApiClient {
       }
     }
 
-    return new ApiError(status, message, code);
+    return new ApiError(status, message, code, payload ?? undefined);
   }
 
   /**
@@ -211,13 +359,23 @@ export class ApiClient {
   private async requestJson<T>(
     path: string,
     fallbackMessage: string,
-    init?: RequestInit & { timeout?: number },
+    init?: RequestInit & { timeout?: number; idempotent?: boolean; auth?: boolean },
   ): Promise<T> {
+    // Only known-idempotent requests are retried; a lost response to a
+    // mutation must not be replayed behind the user's back.
+    const retryable = isIdempotentRequest(init);
     try {
       return await withRetry(
         async () => {
           const timeout = init?.timeout ?? this.defaultTimeout;
-          const { timeout: _timeout, ...fetchInit } = init ?? {};
+          const { timeout: _timeout, idempotent: _idempotent, auth, ...fetchInit } = init ?? {};
+          if (auth) {
+            // Authenticated routes send the wallet session's bearer token.
+            const session = getSession();
+            const headers = new Headers(fetchInit.headers);
+            if (session) headers.set("Authorization", `Bearer ${session.token}`);
+            fetchInit.headers = Object.fromEntries(headers.entries());
+          }
           const controller = new AbortController();
           let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
@@ -238,6 +396,9 @@ export class ApiClient {
 
             const body = (await response.json().catch(() => null)) as unknown;
             if (!response.ok) {
+              // An expired or revoked token is useless; drop it so the UI asks
+              // the wallet to sign in again instead of retrying with it.
+              if (auth && response.status === 401) clearSession();
               throw this.toApiError(response.status, body, fallbackMessage);
             }
             return body as T;
@@ -250,9 +411,9 @@ export class ApiClient {
             if (timeoutId) clearTimeout(timeoutId);
           }
         },
-        3,
+        retryable ? 3 : 1,
         500,
-        (err) => this.shouldRetry(err),
+        (err) => retryable && this.shouldRetry(err),
       );
     } catch (err) {
       if (err instanceof Error) {
@@ -274,15 +435,25 @@ export class ApiClient {
     }
   }
 
+  /**
+   * `idempotencyKey` (#1266) is sent as `Idempotency-Key`. Reusing it for a
+   * retry of the same payload makes the backend replay the original response
+   * instead of building again, which also makes the automatic 5xx retries in
+   * `requestJson` safe. A different payload with the same key gets a 409
+   * `idempotency_key_conflict`.
+   */
   async buildCreateSplitXdr(
     payload: CreateSplitPayload,
+    options: { idempotencyKey?: string } = {},
   ): Promise<BuildSplitResponse> {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (options.idempotencyKey) headers["Idempotency-Key"] = options.idempotencyKey;
     return this.requestJson<BuildSplitResponse>(
       "/splits",
       "Failed to build split transaction",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       },
     );
@@ -299,6 +470,118 @@ export class ApiClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sourceAddress }),
+      },
+    );
+  }
+
+  async recordPayoutAttempt(payload: PayoutAttemptMetadata): Promise<PayoutRecoveryStatus> {
+    return this.requestJson<PayoutRecoveryStatus>(
+      "/transactions/recovery/attempts",
+      "Failed to save payout recovery metadata",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        idempotent: true,
+        auth: true,
+      },
+    );
+  }
+
+  async getPayoutRecoveryStatus(txHash: string): Promise<PayoutRecoveryStatus> {
+    return this.requestJson<PayoutRecoveryStatus>(
+      `/transactions/recovery/attempts/${encodeURIComponent(txHash)}`,
+      "Failed to check payout recovery status",
+      { auth: true },
+    );
+  }
+
+  // ── Wallet sign-in and account settings (#1719) ────────────────────────────
+
+  async requestWalletChallenge(walletAddress: string): Promise<WalletChallenge> {
+    return this.requestJson<WalletChallenge>("/auth/wallet/challenge", "Failed to start wallet sign-in", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ walletAddress }),
+    });
+  }
+
+  async verifyWalletChallenge(input: {
+    walletAddress: string;
+    challengeId: string;
+    signature: string;
+  }): Promise<AccountProfile & { token: string }> {
+    return this.requestJson<AccountProfile & { token: string }>(
+      "/auth/wallet/verify",
+      "Failed to verify wallet sign-in",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async getAccountProfile(): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to load account settings", {
+      auth: true,
+    });
+  }
+
+  async updateAccountProfile(update: { alias: string }): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to save account settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+      auth: true,
+    });
+  }
+
+  async requestEmailChange(newEmail: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/email-change/request",
+      "Failed to request email change",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ newEmail }),
+        auth: true,
+      },
+    );
+  }
+
+  /** Completes the two-step email change; no bearer token — the link proves control. */
+  async confirmEmailChange(token: string): Promise<{ success: boolean; email?: string }> {
+    return this.requestJson<{ success: boolean; email?: string }>(
+      "/auth/email-change/confirm",
+      "Failed to confirm email change",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+    );
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to load notification preferences",
+      { auth: true },
+    );
+  }
+
+  async updateNotificationPreferences(
+    preferences: NotificationPreference[],
+  ): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to save notification preferences",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferences }),
+        auth: true,
       },
     );
   }
@@ -439,6 +722,111 @@ export class ApiClient {
     );
   }
 
+  // ── Project lifecycle (#1728–#1731) ───────────────────────────────────────
+  // Every request identifies the wallet via `X-Stellar-Address`; the backend
+  // resolves roles from stored project state, never from the body.
+
+  private walletHeaders(address: string, json = false): Record<string, string> {
+    const headers: Record<string, string> = { "X-Stellar-Address": address };
+    if (json) headers["Content-Type"] = "application/json";
+    return headers;
+  }
+
+  async getProjectActivity(
+    projectId: string,
+    requester: string,
+    options: { cursor?: string | null; limit?: number } = {},
+  ): Promise<ProjectActivityPage> {
+    const query = new URLSearchParams();
+    if (options.cursor) query.set("cursor", options.cursor);
+    if (options.limit) query.set("limit", String(options.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return this.requestJson<ProjectActivityPage>(
+      `/splits/${encodeURIComponent(projectId)}/activity${suffix}`,
+      "Failed to fetch project activity",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async getProjectArchival(projectId: string, requester: string): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/archival`,
+      "Failed to fetch archival status",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async archiveProject(
+    projectId: string,
+    requester: string,
+    reason?: string,
+  ): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/archive`,
+      "Failed to archive project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  async restoreProject(projectId: string, requester: string): Promise<ProjectArchivalState> {
+    return this.requestJson<ProjectArchivalState>(
+      `/splits/${encodeURIComponent(projectId)}/restore`,
+      "Failed to restore project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify({}),
+      },
+    );
+  }
+
+  async getProjectDeletionDecision(
+    projectId: string,
+    requester: string,
+  ): Promise<{ role?: string; decision: ProjectDeletionPreview }> {
+    return this.requestJson<{ role?: string; decision: ProjectDeletionPreview }>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/deletion-decision`,
+      "Failed to load deletion decision",
+      { headers: this.walletHeaders(requester) },
+    );
+  }
+
+  async deleteProject(
+    projectId: string,
+    requester: string,
+    confirmationText: string,
+  ): Promise<ProjectDeletionResult> {
+    return this.requestJson<ProjectDeletionResult>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/delete`,
+      "Failed to delete project",
+      {
+        method: "POST",
+        headers: this.walletHeaders(requester, true),
+        body: JSON.stringify({ confirmed: true, confirmationText }),
+      },
+    );
+  }
+
+  async updateProjectExpiration(
+    projectId: string,
+    owner: string,
+    expiresAt: string | null,
+  ): Promise<ProjectExpirationState> {
+    return this.requestJson<ProjectExpirationState>(
+      `/splits/${encodeURIComponent(projectId)}/expiration`,
+      "Failed to update project expiration",
+      {
+        method: "PATCH",
+        headers: this.walletHeaders(owner, true),
+        body: JSON.stringify({ owner, expiresAt }),
+      },
+    );
+  }
+
   async getSplit(projectId: string): Promise<SplitProject> {
     const raw = await this.requestJson<Record<string, unknown>>(
       `/splits/${encodeURIComponent(projectId)}`,
@@ -447,12 +835,21 @@ export class ApiClient {
     return mapProjectToCamelCase(raw);
   }
 
+  /**
+   * Fetches every project by paging through `GET /splits`. The backend caps
+   * `limit` at 100 and defaults it to 10, so a single unparameterised call
+   * would silently drop projects.
+   */
   async getAllSplits(): Promise<SplitProject[]> {
-    const raws = await this.requestJson<Record<string, unknown>[]>(
-      "/splits",
-      "Failed to fetch projects",
-    );
-    return raws.map(mapProjectToCamelCase);
+    const pageSize = 100;
+    const maxPages = 20;
+    const all: SplitProject[] = [];
+    for (let page = 0; page < maxPages; page++) {
+      const batch = await this.listProjects({ start: page * pageSize, limit: pageSize });
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+    }
+    return all;
   }
 
   async listProjects(
@@ -464,11 +861,11 @@ export class ApiClient {
     if (params?.search !== undefined && params.search) query.set("search", params.search);
     if (params?.type !== undefined && params.type) query.set("type", params.type);
     const suffix = query.toString() ? `?${query.toString()}` : "";
-    const raws = await this.requestJson<Record<string, unknown>[]>(
+    const body = await this.requestJson<unknown>(
       `/splits${suffix}`,
       "Failed to fetch projects",
     );
-    return raws.map(mapProjectToCamelCase);
+    return unwrapProjectList(body).map(mapProjectToCamelCase);
   }
 
   async getClaimable(
@@ -496,10 +893,24 @@ export class ApiClient {
     start = 0,
     limit = 100,
   ): Promise<TokenAllowlistState> {
-    return this.requestJson<TokenAllowlistState>(
+    // The backend reports the total as `count` (AdminAllowlistResponseSchema).
+    const body = await this.requestJson<{
+      admin: string | null;
+      count?: number;
+      allowedTokenCount?: number;
+      tokens?: string[];
+    }>(
       `/splits/admin/allowlist?start=${start}&limit=${limit}`,
       "Failed to fetch token allowlist",
     );
+    const tokens = Array.isArray(body?.tokens) ? body.tokens : [];
+    return {
+      admin: body?.admin ?? null,
+      allowedTokenCount: body?.count ?? body?.allowedTokenCount ?? tokens.length,
+      tokens,
+      start,
+      limit,
+    };
   }
 
   async getAdminStatus(): Promise<AdminStatusState> {
@@ -570,6 +981,118 @@ export class ApiClient {
       clearTimeout(timeoutId);
     }
   }
+
+  // ── Ownership transfer ──────────────────────────────────────────────────────
+
+  /**
+   * Transfers project ownership (`POST /collaboration/projects/:id/transfer-ownership`).
+   * The backend authorizes against `X-Stellar-Address` and its own owner
+   * record, so the caller's view of who owns the project is never trusted.
+   * Not retried: a lost response must not replay an irreversible action.
+   */
+  async transferProjectOwnership(
+    projectId: string,
+    newOwner: string,
+    requesterAddress: string,
+  ): Promise<OwnershipTransferResponse> {
+    return this.requestJson<OwnershipTransferResponse>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/transfer-ownership`,
+      "Failed to transfer project ownership",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stellar-Address": requesterAddress,
+        },
+        body: JSON.stringify({ newOwner }),
+      },
+    );
+  }
+
+  // ── Account email flows ─────────────────────────────────────────────────────
+
+  /** Always resolves the same way for known and unknown emails (202). */
+  async requestPasswordReset(email: string, resetUrlBase?: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/password-reset/request",
+      "Failed to request a password reset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(resetUrlBase ? { email, resetUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmPasswordReset(token: string, newPassword: string): Promise<PasswordResetConfirmResponse> {
+    return this.requestJson<PasswordResetConfirmResponse>(
+      "/auth/password-reset/confirm",
+      "Failed to reset password",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, newPassword }),
+      },
+    );
+  }
+
+  /** Same response whether or not the email is registered; 429 while cooling down. */
+  async resendEmailVerification(
+    email: string,
+    verifyUrlBase?: string,
+  ): Promise<{ success: boolean; retryAfterSeconds?: number }> {
+    return this.requestJson<{ success: boolean; retryAfterSeconds?: number }>(
+      "/auth/email-verification/resend",
+      "Failed to send verification email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(verifyUrlBase ? { email, verifyUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmEmailVerification(token: string): Promise<{ success: boolean; email?: string }> {
+    return this.requestJson<{ success: boolean; email?: string }>(
+      "/auth/email-verification/confirm",
+      "Failed to verify email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+    );
+  }
+}
+
+export interface OwnershipTransferRecord {
+  id: string;
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  transferredAt: string;
+}
+
+export interface OwnershipAuditEntry {
+  action: "ownership.transferred";
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  at: string;
+}
+
+export interface OwnershipTransferResponse {
+  transfer: OwnershipTransferRecord;
+  isNewOwner: boolean;
+  audit: OwnershipAuditEntry[];
+}
+
+export interface PasswordResetConfirmResponse {
+  success: boolean;
+  email?: string;
+  sessionsRevoked?: boolean;
 }
 
 /**
@@ -618,6 +1141,18 @@ function numberFrom(value: unknown, fallback = 0): number {
 function booleanFrom(value: unknown, fallback = false): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
+/**
+ * `GET /splits` responds with `{ projects, total, nextCursor }`. A bare array
+ * is still accepted so older backends keep working.
+ */
+export function unwrapProjectList(body: unknown): Record<string, unknown>[] {
+  if (Array.isArray(body)) return body as Record<string, unknown>[];
+  if (body && typeof body === "object" && Array.isArray((body as { projects?: unknown }).projects)) {
+    return (body as { projects: Record<string, unknown>[] }).projects;
+  }
+  throw new ApiError(502, "Unexpected response shape from /splits.", "invalid_response");
+}
+
 function mapProjectToCamelCase(p: Record<string, unknown>): SplitProject {
   const collaborators = Array.isArray(p.collaborators)
     ? (p.collaborators as Record<string, unknown>[])
@@ -633,10 +1168,48 @@ function mapProjectToCamelCase(p: Record<string, unknown>): SplitProject {
     balance: stringFrom(p.balance, "0"),
     totalDistributed: stringFrom(p.totalDistributed ?? p.total_distributed, "0"),
     distributionRound: numberFrom(p.distributionRound ?? p.distribution_round),
+    // Off-chain lifecycle metadata. `undefined` means the backend could not
+    // report it (e.g. database outage); `null` means "none".
+    ...(p.expiresAt === null || typeof p.expiresAt === "string"
+      ? { expiresAt: p.expiresAt as string | null }
+      : {}),
+    ...(typeof p.archived === "boolean"
+      ? {
+          archived: p.archived,
+          archivedAt: typeof p.archivedAt === "string" ? p.archivedAt : null,
+        }
+      : {}),
     collaborators: collaborators.map((c) => ({
       address: stringFrom(c.address),
       alias: stringFrom(c.alias),
       basisPoints: numberFrom(c.basisPoints ?? c.basis_points),
     })),
+    participantPaymentStatuses: Array.isArray(p.participantPaymentStatuses)
+      ? (p.participantPaymentStatuses as Record<string, unknown>[]).flatMap((status) => {
+          const state = status.status;
+          if (
+            state !== "paid" &&
+            state !== "pending" &&
+            state !== "failed" &&
+            state !== "unpaid"
+          ) {
+            return [];
+          }
+          const item: ParticipantPaymentStatus = {
+            address: stringFrom(status.address),
+            alias: typeof status.alias === "string" ? status.alias : null,
+            basisPoints: numberFrom(status.basisPoints),
+            status: state as ParticipantPaymentState,
+            roundId: typeof status.roundId === "string" ? status.roundId : null,
+            lastUpdated: numberFrom(status.lastUpdated, NaN),
+          };
+          return [{
+            ...item,
+            lastUpdated: Number.isFinite(item.lastUpdated) ? item.lastUpdated : null,
+          }];
+        })
+      : p.participantPaymentStatuses === null
+        ? null
+        : undefined,
   };
 }

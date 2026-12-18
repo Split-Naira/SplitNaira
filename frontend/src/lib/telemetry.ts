@@ -62,9 +62,43 @@ export function registerTelemetrySink(sink: TelemetrySink): () => void {
 }
 
 const ADDRESS_PATTERN = /\b[GC][A-Z2-7]{55}\b/g;
+const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 export function scrubTelemetryText(text: string): string {
-  return text.replace(ADDRESS_PATTERN, "[WALLET_REDACTED]").slice(0, 300);
+  return text
+    .replace(ADDRESS_PATTERN, "[WALLET_REDACTED]")
+    .replace(EMAIL_PATTERN, "[EMAIL_REDACTED]")
+    .slice(0, 300);
+}
+
+/**
+ * Privacy-safe analytics event schema (Issue #1535).
+ * Validates that event payloads never contain PII or unredacted wallet addresses.
+ */
+export interface PrivacyAnalyticsEventSchema {
+  eventName: string;
+  category: "split.lifecycle" | "navigation" | "user.action";
+  anonymizedUserId?: string;
+  properties: Record<string, string | number | boolean>;
+  timestamp: number;
+}
+
+/** `search` ignores `lastIndex`, so the global patterns stay deterministic here. */
+function isPrivacySafeValue(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.search(ADDRESS_PATTERN) === -1 && value.search(EMAIL_PATTERN) === -1;
+  }
+  return typeof value === "number" || typeof value === "boolean";
+}
+
+/** Never throws: malformed or nested payloads are reported as invalid. */
+export function validatePrivacyAnalyticsEvent(event: PrivacyAnalyticsEventSchema): boolean {
+  if (!event?.eventName || !event.category || typeof event.timestamp !== "number") {
+    return false;
+  }
+  const { eventName, category, anonymizedUserId = "", properties } = event;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false;
+  return [eventName, category, anonymizedUserId, ...Object.values(properties)].every(isPrivacySafeValue);
 }
 
 export function classifyLifecycleError(error: unknown): SplitLifecycleErrorKind {

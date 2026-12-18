@@ -50,6 +50,15 @@ function baseProps(overrides: Partial<ComponentProps<typeof ProjectsList>> = {})
     sorobanSplitFlowBusy: false,
     getExplorerUrl: vi.fn().mockReturnValue("https://example.com"),
     getExplorerLabel: vi.fn().mockReturnValue("Explorer"),
+    lifecycleClient: {
+      getProjectActivity: vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+      getProjectArchival: vi.fn().mockRejectedValue(new Error("not under test")),
+      archiveProject: vi.fn(),
+      restoreProject: vi.fn(),
+      getProjectDeletionDecision: vi.fn(),
+      deleteProject: vi.fn(),
+      updateProjectExpiration: vi.fn(),
+    },
     ...overrides,
   };
 }
@@ -257,5 +266,70 @@ describe("ProjectsList payout receipts", () => {
     render(<ProjectsList {...baseProps({ selectedProjectId: "P1", fetchedProject: buildProject(), history })} />);
 
     expect(screen.getByRole("link", { name: "View receipt" })).toHaveAttribute("href", `/receipts/${hash}`);
+  });
+});
+
+describe("ProjectsList archived browsing (#1731)", () => {
+  const projectsList = [
+    buildProject({ projectId: "P1", title: "Live Project", archived: false }),
+    buildProject({ projectId: "P2", title: "Old Project", archived: true, archivedAt: "2026-06-01T00:00:00.000Z" }),
+    // Status unknown (backend could not report it) stays visible as active.
+    buildProject({ projectId: "P3", title: "Unknown Status" }),
+  ];
+
+  it("shows active projects by default and separates archived ones", async () => {
+    const user = userEvent.setup();
+    render(<ProjectsList {...baseProps({ projectsList })} />);
+
+    expect(screen.getByText("Live Project")).toBeInTheDocument();
+    expect(screen.getByText("Unknown Status")).toBeInTheDocument();
+    expect(screen.queryByText("Old Project")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Archived" }));
+    expect(screen.getByText("Old Project")).toBeInTheDocument();
+    expect(screen.getByTestId("project-card-archived-badge")).toBeInTheDocument();
+    expect(screen.queryByText("Live Project")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getAllByText(/Project|Status/).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("shows an empty state when there are no archived projects", async () => {
+    const user = userEvent.setup();
+    render(<ProjectsList {...baseProps({ projectsList: [projectsList[0]] })} />);
+    await user.click(screen.getByRole("button", { name: "Archived" }));
+    expect(screen.getByTestId("archive-filter-empty")).toHaveTextContent(/No archived projects/);
+  });
+
+  it("marks an archived project in the detail view, blocks distribution and keeps history visible", () => {
+    const archived = buildProject({ projectId: "P2", title: "Old Project", archived: true, balance: "100" });
+    render(
+      <ProjectsList
+        {...baseProps({
+          wallet: { connected: true, address: "GOWNER", network: "testnet" },
+          selectedProjectId: "P2",
+          fetchedProject: archived,
+        })}
+      />,
+    );
+    expect(screen.getByTestId("detail-archived-badge")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Trigger Distribution" })).toBeDisabled();
+    expect(screen.getByText(/blocked while this project is archived/i)).toBeInTheDocument();
+    expect(screen.getByText(/Transparency History/)).toBeInTheDocument();
+  });
+
+  it("marks an expired project in the detail view and blocks distribution", () => {
+    const expired = buildProject({ projectId: "P4", expiresAt: "2020-01-01T00:00:00.000Z", balance: "100" });
+    render(
+      <ProjectsList
+        {...baseProps({
+          wallet: { connected: true, address: "GOWNER", network: "testnet" },
+          selectedProjectId: "P4",
+          fetchedProject: expired,
+        })}
+      />,
+    );
+    expect(screen.getByTestId("detail-expired-badge")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Trigger Distribution" })).toBeDisabled();
   });
 });

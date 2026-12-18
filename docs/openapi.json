@@ -621,6 +621,106 @@
         ],
         "type": "object"
       },
+      "ProjectArchivalState": {
+        "properties": {
+          "allowedActions": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "archivedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "archivedBy": {
+            "nullable": true,
+            "type": "string"
+          },
+          "blockedActions": {
+            "items": {
+              "enum": [
+                "fund",
+                "edit_collaborators",
+                "distribute",
+                "cancel"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "canArchive": {
+            "type": "boolean"
+          },
+          "canRestore": {
+            "type": "boolean"
+          },
+          "events": {
+            "items": {
+              "properties": {
+                "archivedAt": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "archivedBy": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "restoredAt": {
+                  "format": "date-time",
+                  "nullable": true,
+                  "type": "string"
+                },
+                "restoredBy": {
+                  "nullable": true,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "archivedBy",
+                "archivedAt",
+                "reason",
+                "restoredBy",
+                "restoredAt"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "reason": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "projectId",
+          "archived",
+          "archivedAt",
+          "archivedBy",
+          "reason",
+          "blockedActions",
+          "allowedActions",
+          "canArchive",
+          "canRestore",
+          "events"
+        ],
+        "type": "object"
+      },
       "ReadinessComponents": {
         "properties": {
           "contract": {
@@ -731,7 +831,7 @@
       },
       "bearerAuth": {
         "bearerFormat": "JWT",
-        "description": "JWT obtained from POST /users/login",
+        "description": "JWT obtained from a verified signed-wallet challenge; creator analytics reject address-only legacy tokens.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -777,6 +877,477 @@
         "summary": "Get API information",
         "tags": [
           "System"
+        ]
+      }
+    },
+    "/auth/wallet/challenge": {
+      "post": {
+        "description": "Issues a short-lived, single-use challenge (default 5 minutes, see WALLET_CHALLENGE_TTL_MS) bound to one Stellar account address. The wallet must sign the returned `challenge` string with the Ed25519 key behind the address and submit the base64 signature to POST /auth/wallet/verify. Requesting a new challenge does not invalidate earlier ones; each is single-use.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "walletAddress": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "walletAddress"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "challenge": {
+                      "description": "Exact UTF-8 message the wallet must sign; do not trim or reformat it",
+                      "type": "string"
+                    },
+                    "challengeId": {
+                      "description": "Pass this to POST /auth/wallet/verify",
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "expiresInSeconds": {
+                      "exclusiveMinimum": true,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "issuedAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    },
+                    "walletAddress": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "challengeId",
+                    "walletAddress",
+                    "challenge",
+                    "issuedAt",
+                    "expiresAt",
+                    "expiresInSeconds"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Challenge issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "RATE_LIMIT_EXCEEDED",
+                  "message": "Too many requests. Please retry after the rate limit window.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Request a signed wallet login challenge",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/auth/wallet/verify": {
+      "post": {
+        "description": "Verifies the base64 Ed25519 signature over the exact challenge string against the address the challenge was issued for, then returns a JWT bearer token for an active registered account. Unknown, expired, reused, mismatched, and malformed challenges fail with 401; the signature is verified before the account lookup, and the challenge is consumed exactly once.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "challengeId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d",
+                "signature": "OUq3...base64-encoded-ed25519-signature...==",
+                "walletAddress": "GBJRKIYXAAFD3NZCWJXGUTNKYUQFZC2ANS6LRMBPJCE4IZSMJJMZPQBT"
+              },
+              "schema": {
+                "properties": {
+                  "challengeId": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "signature": {
+                    "description": "Base64-encoded 64-byte Ed25519 signature over the challenge string",
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "walletAddress": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "walletAddress",
+                  "challengeId",
+                  "signature"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "alias": {
+                      "type": "string"
+                    },
+                    "createdAt": {
+                      "type": "string"
+                    },
+                    "email": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "isActive": {
+                      "type": "boolean"
+                    },
+                    "requestId": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "enum": [
+                        "company",
+                        "customer",
+                        "driver"
+                      ],
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "updatedAt": {
+                      "type": "string"
+                    },
+                    "walletAddress": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "walletAddress",
+                    "role",
+                    "isActive",
+                    "createdAt",
+                    "updatedAt",
+                    "token"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Signature verified; authenticated user with JWT"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "RATE_LIMIT_EXCEEDED",
+                  "message": "Too many requests. Please retry after the rate limit window.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Verify a wallet signature and issue a JWT",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/collaboration/projects/{projectId}/deletion-decision": {
+      "get": {
+        "description": "Returns the server's financial snapshot, blocking reasons (outstanding balance, pending activity), the deletion mode a confirmed request would use, and the exact confirmation phrase. Records no audit event. Returns 503 when no authoritative financial snapshot is available.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "decision": {
+                      "properties": {
+                        "blocked": {
+                          "type": "boolean"
+                        },
+                        "blockers": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "confirmationPhrase": {
+                          "type": "string"
+                        },
+                        "mode": {
+                          "enum": [
+                            "hard",
+                            "soft",
+                            null
+                          ],
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "projectId": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "requiresConfirmation": {
+                          "type": "boolean"
+                        },
+                        "snapshot": {
+                          "properties": {
+                            "hasClaims": {
+                              "type": "boolean"
+                            },
+                            "hasDeposits": {
+                              "type": "boolean"
+                            },
+                            "hasDistributions": {
+                              "type": "boolean"
+                            },
+                            "outstandingBalanceStroops": {
+                              "type": "string"
+                            },
+                            "pendingActivityCount": {
+                              "type": "integer"
+                            },
+                            "projectId": {
+                              "type": "string"
+                            },
+                            "totalVolumeStroops": {
+                              "type": "string"
+                            },
+                            "transactionCount": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "projectId",
+                            "hasDeposits",
+                            "hasDistributions",
+                            "hasClaims",
+                            "transactionCount"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "projectId",
+                        "snapshot",
+                        "blockers",
+                        "blocked",
+                        "mode",
+                        "reason",
+                        "requiresConfirmation",
+                        "confirmationPhrase"
+                      ],
+                      "type": "object"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "decision"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Deletion decision preview"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Preview the project deletion decision",
+        "tags": [
+          "Collaboration"
         ]
       }
     },
@@ -1296,6 +1867,10 @@
                     },
                     "minItems": 2,
                     "type": "array"
+                  },
+                  "expiresAt": {
+                    "format": "date-time",
+                    "type": "string"
                   },
                   "owner": {
                     "description": "owner",
@@ -2532,6 +3107,405 @@
         ]
       }
     },
+    "/splits/{projectId}/activity": {
+      "get": {
+        "description": "Paginated, redacted edit history (metadata, collaborators, expiration, archive/restore), newest first. Every item has `source: off_chain`; on-chain events are served by `/splits/{projectId}/history`. Pagination is keyset-based on (createdAt, id), so new rows never shift earlier pages. Credential-like fields (tokens, signatures, secrets, XDR, e-mail) are replaced with `[REDACTED]`.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "properties": {
+                          "action": {
+                            "type": "string"
+                          },
+                          "actor": {
+                            "type": "string"
+                          },
+                          "changes": {
+                            "additionalProperties": {
+                              "nullable": true
+                            },
+                            "nullable": true,
+                            "type": "object"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "occurredAt": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "projectId": {
+                            "type": "string"
+                          },
+                          "source": {
+                            "enum": [
+                              "off_chain"
+                            ],
+                            "type": "string"
+                          },
+                          "summary": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "projectId",
+                          "actor",
+                          "action",
+                          "source",
+                          "occurredAt",
+                          "summary",
+                          "changes"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Activity page"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Get the project's off-chain activity timeline",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/splits/{projectId}/archival": {
+      "get": {
+        "description": "Current archival status, the actions blocked/allowed while archived, whether the requester may archive or restore, and every archive/restore event. Archival is an off-chain marker; financial history is unaffected.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
+          }
+        },
+        "summary": "Get the project's archival status and history",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/splits/{projectId}/archive": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "reason": {
+                    "maxLength": 500,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state after archiving"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "CONFLICT",
+                  "message": "A project with ID \"afrobeats_001\" already exists.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict with existing resource"
+          }
+        },
+        "summary": "Archive a project (owner only)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
     "/splits/{projectId}/claim": {
       "post": {
         "description": "Builds an unsigned XDR allowing a collaborator to claim their allocated share from a project.",
@@ -3213,6 +4187,136 @@
         ]
       }
     },
+    "/splits/{projectId}/expiration": {
+      "patch": {
+        "description": "`expiresAt` is an ISO-8601 instant (send UTC); `null` clears the expiration. It must be in the future and after project creation. Expired projects cannot be reconfigured (410). After expiry, deposits, distributions, claims, locking and metadata/collaborator edits are rejected.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "expiresAt": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "owner": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "expiresAt"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "createdAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "expiresAt": {
+                      "format": "date-time",
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "projectId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "projectId",
+                    "createdAt",
+                    "expiresAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Authoritative expiration state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Project has expired"
+          }
+        },
+        "summary": "Set, update or clear the project expiration (owner only)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
     "/splits/{projectId}/history": {
       "get": {
         "description": "Returns paginated on-chain distribution (`round`) and payout (`payment`) events for a project, newest first. Pass the previous response's `nextCursor` back as the `cursor` query parameter to page forward.",
@@ -3638,16 +4742,121 @@
         ]
       }
     },
-    "/transactions/history": {
+    "/splits/{projectId}/restore": {
+      "post": {
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Verified Stellar wallet address (G…) of the requester.",
+            "in": "header",
+            "name": "x-stellar-address",
+            "required": true,
+            "schema": {
+              "description": "Verified Stellar wallet address (G…) of the requester.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectArchivalState"
+                }
+              }
+            },
+            "description": "Archival state after restoring"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "CONFLICT",
+                  "message": "A project with ID \"afrobeats_001\" already exists.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Conflict with existing resource"
+          }
+        },
+        "summary": "Restore an archived project (owner only)",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
+    "/transactions/export": {
       "get": {
-        "description": "Returns paginated payout records with optional wallet, date, and status filters.",
+        "description": "Always scoped to the authenticated wallet from the bearer token, never a request parameter. format=csv (default) streams an injection-safe CSV of the full matching result set, capped at 50,000 rows. format=json returns one limit/offset page.",
         "parameters": [
           {
             "in": "query",
-            "name": "walletAddress",
+            "name": "format",
             "required": false,
             "schema": {
-              "pattern": "^G[A-Z2-7]{55}$",
+              "default": "csv",
+              "enum": [
+                "csv",
+                "json"
+              ],
               "type": "string"
             }
           },
@@ -3713,8 +4922,15 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "hasMore": {
+                      "type": "boolean"
+                    },
                     "limit": {
                       "type": "integer"
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
                     },
                     "offset": {
                       "type": "integer"
@@ -3775,7 +4991,230 @@
                     "transactions",
                     "total",
                     "limit",
-                    "offset"
+                    "offset",
+                    "hasMore",
+                    "nextCursor"
+                  ],
+                  "type": "object"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "CSV file (format=csv) or a paginated JSON page (format=json)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Export the authenticated wallet's own transaction history",
+        "tags": [
+          "Transactions"
+        ]
+      }
+    },
+    "/transactions/history": {
+      "get": {
+        "description": "Returns payout records with optional wallet, date, and status filters. Use `cursor` with the `nextCursor` from the previous response for stable keyset pagination (recommended for large result sets); `offset` remains supported for backward compatibility. When both are supplied, `cursor` takes precedence. `limit` is capped at 100.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "walletAddress",
+            "required": false,
+            "schema": {
+              "pattern": "^G[A-Z2-7]{55}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "startDate",
+            "required": false,
+            "schema": {
+              "exclusiveMinimum": true,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "endDate",
+            "required": false,
+            "schema": {
+              "exclusiveMinimum": true,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "pending",
+                "completed",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "nullable": true,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "hasMore": {
+                      "type": "boolean"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "total": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "transactions": {
+                      "items": {
+                        "properties": {
+                          "amount": {
+                            "type": "string"
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "recipient": {
+                            "type": "string"
+                          },
+                          "roundId": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "pending",
+                              "completed",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
+                          "timestamp": {
+                            "type": "integer"
+                          },
+                          "token": {
+                            "type": "string"
+                          },
+                          "txHash": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "roundId",
+                          "recipient",
+                          "amount",
+                          "token",
+                          "timestamp",
+                          "txHash",
+                          "status"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "transactions",
+                    "total",
+                    "limit",
+                    "offset",
+                    "hasMore",
+                    "nextCursor"
                   ],
                   "type": "object"
                 }
@@ -3931,7 +5370,7 @@
     },
     "/transactions/recipient/{walletAddress}": {
       "get": {
-        "description": "Returns all payout records sent to the given Stellar wallet address.",
+        "description": "Returns payout records sent to the given Stellar wallet address. Supports the same cursor/limit pagination as /transactions/history; the response always includes the wallet address.",
         "parameters": [
           {
             "in": "path",
@@ -3939,6 +5378,38 @@
             "required": true,
             "schema": {
               "pattern": "^G[A-Z2-7]{55}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "nullable": true,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
               "type": "string"
             }
           }
@@ -3949,7 +5420,21 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "hasMore": {
+                      "type": "boolean"
+                    },
+                    "limit": {
+                      "type": "integer"
+                    },
+                    "nextCursor": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
                     "total": {
+                      "minimum": 0,
                       "type": "integer"
                     },
                     "transactions": {
@@ -4006,6 +5491,10 @@
                   "required": [
                     "transactions",
                     "total",
+                    "limit",
+                    "offset",
+                    "hasMore",
+                    "nextCursor",
                     "walletAddress"
                   ],
                   "type": "object"
@@ -4041,6 +5530,347 @@
           }
         },
         "summary": "List transactions for a recipient",
+        "tags": [
+          "Transactions"
+        ]
+      }
+    },
+    "/transactions/recovery/attempts": {
+      "post": {
+        "description": "Requires a bearer token. The attempt is bound to the authenticated wallet: a client-supplied `sourceAccount` is optional and, when sent, must equal that wallet. The wallet must be the project owner or a collaborator according to on-chain project state; otherwise (including for an unknown project) the response is 403 `payout_project_forbidden`.\n\nBefore anything is persisted the metadata is verified against the transaction itself. The envelope comes from `envelopeXdr` (the signed envelope the client submitted) when present, otherwise from Soroban RPC. It must hash to `txHash` under the configured network passphrase, its source must be the authenticated wallet, and it must contain exactly one invocation of a supported payout function (`distribute`, or `claim` paying the same wallet) on the configured contract with `projectId` as the project argument. Stable error codes: `payout_envelope_malformed` (400), `payout_source_mismatch` (403), `payout_transaction_not_found` (404, retry or send `envelopeXdr`), `payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, `payout_project_mismatch` and `payout_transaction_failed` (422).\n\nThe response is the persisted attempt with `status: \"pending\"` on first registration: acceptance by the network does **not** mean the payout succeeded, so the outcome must be resolved by polling `GET /transactions/recovery/attempts/{txHash}` (a scheduled reconciliation worker also advances pending attempts). Registration is idempotent for the same hash and metadata; re-registering the same hash with different metadata returns 409 `payout_attempt_conflict`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "envelopeXdr": {
+                    "maxLength": 20000,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9+/=]+$",
+                    "type": "string"
+                  },
+                  "projectId": {
+                    "maxLength": 32,
+                    "minLength": 1,
+                    "pattern": "^[a-zA-Z0-9_]+$",
+                    "type": "string"
+                  },
+                  "sourceAccount": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "txHash": {
+                    "pattern": "^[0-9a-fA-F]{64}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "txHash",
+                  "projectId"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "failureCode": {
+                      "description": "Null unless `status` is `failed`. `transaction_failed` means the network included a failed transaction (see `failureLedger`). `transaction_expired` means the hash was still NOT_FOUND after the submission validity window, so it will never be included.",
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "failureLedger": {
+                      "description": "Ledger containing the failed transaction, or null for `transaction_expired`",
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "lastCheckedAt": {
+                      "description": "Unix epoch milliseconds of the last network reconciliation, or null before the first check",
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "networkPassphrase": {
+                      "description": "Network the transaction was submitted to",
+                      "type": "string"
+                    },
+                    "projectId": {
+                      "description": "Project the payout belongs to",
+                      "type": "string"
+                    },
+                    "sourceAccount": {
+                      "description": "Stellar account that signed and submitted the payout",
+                      "type": "string"
+                    },
+                    "status": {
+                      "description": "`pending` means the outcome is unknown: the transaction was accepted for submission but has not been confirmed or rejected on-chain yet. Keep polling this endpoint; do not resubmit. `completed` is final. `failed` is final and is the only state in which a retry may be safe.",
+                      "enum": [
+                        "pending",
+                        "completed",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "submittedAt": {
+                      "description": "Unix epoch milliseconds when the attempt was first registered",
+                      "type": "integer"
+                    },
+                    "txHash": {
+                      "description": "Lowercase hex transaction hash used as the recovery idempotency key",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "txHash",
+                    "projectId",
+                    "sourceAccount",
+                    "networkPassphrase",
+                    "submittedAt",
+                    "status",
+                    "failureCode",
+                    "failureLedger",
+                    "lastCheckedAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Persisted payout attempt. `status` is `pending` on first registration, meaning the on-chain outcome is not known yet; poll the GET endpoint instead of submitting the payout again."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`payout_project_forbidden` when the wallet is not on the project (or it does not exist); `payout_source_mismatch` when the transaction or `sourceAccount` belongs to another wallet."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`payout_transaction_not_found`: no `envelopeXdr` was sent and Soroban RPC does not know the hash yet."
+          },
+          "409": {
+            "description": "Transaction hash is already associated with different metadata (`payout_attempt_conflict`). The original attempt is untouched; register a retry only under its own new hash."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The transaction does not match the metadata or is not a supported payout (`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, `payout_project_mismatch`, `payout_transaction_failed`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Register a submitted payout for recovery",
+        "tags": [
+          "Transactions"
+        ]
+      }
+    },
+    "/transactions/recovery/attempts/{txHash}": {
+      "get": {
+        "description": "Checks the stored transaction hash against Soroban RPC and updates its persisted recovery status.\n\nRequires a bearer token. Only the wallet the attempt is bound to may read it or trigger reconciliation; for any other wallet the response is the same 404 as for an unknown hash, and no RPC work is done.\n\nUnknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction may still be in flight, so the attempt stays `pending` and this endpoint must be polled. `NOT_FOUND` is never treated as a failure on its own. If the hash is still unknown 6 minutes after `submittedAt`, the attempt becomes `failed` with `failureCode: \"transaction_expired\"`; a transaction that can no longer be included may be safely retried under a new hash.\n\nSafe retries: never resubmit while `status` is `pending` — the original transaction may still land, and resubmitting can pay collaborators twice. Only `failed` is final and eligible for a retry. A retry must be a newly built, newly signed transaction with its own hash; hashes are immutable and replaying one fails on-chain. `completed` is final even if a later observation is stale.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txHash",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-fA-F0-9]{64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "failureCode": {
+                      "description": "Null unless `status` is `failed`. `transaction_failed` means the network included a failed transaction (see `failureLedger`). `transaction_expired` means the hash was still NOT_FOUND after the submission validity window, so it will never be included.",
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "failureLedger": {
+                      "description": "Ledger containing the failed transaction, or null for `transaction_expired`",
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "lastCheckedAt": {
+                      "description": "Unix epoch milliseconds of the last network reconciliation, or null before the first check",
+                      "nullable": true,
+                      "type": "integer"
+                    },
+                    "networkPassphrase": {
+                      "description": "Network the transaction was submitted to",
+                      "type": "string"
+                    },
+                    "projectId": {
+                      "description": "Project the payout belongs to",
+                      "type": "string"
+                    },
+                    "sourceAccount": {
+                      "description": "Stellar account that signed and submitted the payout",
+                      "type": "string"
+                    },
+                    "status": {
+                      "description": "`pending` means the outcome is unknown: the transaction was accepted for submission but has not been confirmed or rejected on-chain yet. Keep polling this endpoint; do not resubmit. `completed` is final. `failed` is final and is the only state in which a retry may be safe.",
+                      "enum": [
+                        "pending",
+                        "completed",
+                        "failed"
+                      ],
+                      "type": "string"
+                    },
+                    "submittedAt": {
+                      "description": "Unix epoch milliseconds when the attempt was first registered",
+                      "type": "integer"
+                    },
+                    "txHash": {
+                      "description": "Lowercase hex transaction hash used as the recovery idempotency key",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "txHash",
+                    "projectId",
+                    "sourceAccount",
+                    "networkPassphrase",
+                    "submittedAt",
+                    "status",
+                    "failureCode",
+                    "failureLedger",
+                    "lastCheckedAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Latest payout recovery status. `pending` means the outcome is unconfirmed (including RPC `NOT_FOUND`): keep polling. `completed` is final. `failed` with `transaction_failed` or `transaction_expired` is final and is the only state where a retry may be safe."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reconcile a submitted payout",
         "tags": [
           "Transactions"
         ]
@@ -4161,7 +5991,8 @@
     },
     "/users/login": {
       "post": {
-        "description": "Authenticates a registered user and returns a JWT bearer token.",
+        "deprecated": true,
+        "description": "Deprecated by the signed wallet challenge flow (Issue #1232): this endpoint authenticates from a public wallet address alone. Returns a JWT for an active registered wallet. Five failed attempts within 15 minutes lock that wallet for 15 minutes. Unknown, inactive, deleted, and locked wallets receive the same 401 response. The existing per-IP limiter may also return 429. Migrate to POST /auth/wallet/challenge followed by POST /auth/wallet/verify.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -4245,6 +6076,87 @@
             },
             "description": "Validation error"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "code": "UNAUTHORIZED",
+                  "details": {},
+                  "error": "unauthorized",
+                  "message": "Unable to sign in. Check your details or try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "summary": "Log in by wallet address",
+        "tags": [
+          "Users"
+        ]
+      }
+    },
+    "/users/me": {
+      "delete": {
+        "description": "Marks the account deleted rather than removing the row; financial/audit records are untouched. See lib/soft-delete.ts for the retention policy.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "deletedAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "walletAddress": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "walletAddress",
+                    "deletedAt"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Account soft-deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -4276,13 +6188,16 @@
             "description": "Internal server error"
           }
         },
-        "summary": "Log in by wallet address",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Soft-delete the authenticated user's account",
         "tags": [
           "Users"
         ]
-      }
-    },
-    "/users/me": {
+      },
       "get": {
         "description": "Returns the profile of the user identified by the JWT bearer token.",
         "responses": {

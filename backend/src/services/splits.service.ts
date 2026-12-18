@@ -6,8 +6,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
-  xdr,
-  rpc
+  xdr
 } from "@stellar/stellar-sdk";
 
 import {
@@ -19,12 +18,16 @@ import {
   invalidateCache,
   type UnsignedTxResponse
 } from "./stellar.js";
+import { assertProjectNotExpired, getProjectExpiration } from "./project-expiration.js";
+import { logger } from "./logger.js";
 
 import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
 
 import {
   createSplitSchema
 } from "../schemas/splits.js";
+import { contractBoolSchema, stroopAmountSchema } from "../schemas/stellar-rpc.schemas.js";
+import { decodeContractValue, readSimulationRetval } from "./rpc-response-validation.js";
 
 import {
   buildCreateProjectContractArgs,
@@ -107,6 +110,22 @@ export async function buildUnsignedContractCall(input: {
 export async function buildCreateProjectUnsignedXdr(
   input: z.infer<typeof createSplitSchema>
 ) {
+  const existingProject = await simulateReadOnlyContractCall(
+    "project_exists",
+    [nativeToScVal(input.projectId, { type: "symbol" })],
+  );
+  if (
+    existingProject &&
+    decodeContractValue("simulateTransaction:project_exists", contractBoolSchema, existingProject)
+  ) {
+    throw new AppError(
+      ErrorType.CONFLICT,
+      ErrorCode.PROJECT_EXISTS,
+      `Project ID "${input.projectId}" already exists on-chain. Choose a unique project ID and try again.`,
+      { message: "Choose a unique project ID and retry.", action: "Change Project ID" },
+    );
+  }
+
   const config = loadStellarConfig();
   const server = getStellarRpcServer();
 
@@ -175,7 +194,7 @@ export async function simulateReadOnlyContractCall(
     .build();
 
   const simulated = await server.simulateTransaction(tx);
-  return "result" in simulated ? simulated.result?.retval : undefined;
+  return readSimulationRetval(method, simulated);
 }
 
 export async function fetchProjectsFromContract(start: number, limit: number) {
@@ -203,7 +222,7 @@ export async function fetchProjectsFromContract(start: number, limit: number) {
       .build();
 
     const simulated = await executeWithRetry(() => server.simulateTransaction(tx), { operation: "simulateTransaction" });
-    const retval = "result" in simulated ? simulated.result?.retval : undefined;
+    const retval = readSimulationRetval("list_projects", simulated);
     if (!retval) {
       return [];
     }
@@ -249,7 +268,7 @@ export async function listProjects(
 
 export async function fetchProjectById(projectId: string) {
   const cacheKey = `project:${projectId}`;
-  return getCachedOrFetch<unknown>(cacheKey, async () => {
+  const project = await getCachedOrFetch<unknown>(cacheKey, async () => {
     const config = loadStellarConfig();
     const server = getStellarRpcServer();
 
@@ -270,7 +289,7 @@ export async function fetchProjectById(projectId: string) {
       .build();
 
     const simulated = await executeWithRetry(() => server.simulateTransaction(tx), { operation: "simulateTransaction" });
-    const retval = "result" in simulated ? simulated.result?.retval : undefined;
+    const retval = readSimulationRetval("get_project", simulated);
     if (!retval) {
       return null;
     }
@@ -279,7 +298,9 @@ export async function fetchProjectById(projectId: string) {
       "get_balance",
       [nativeToScVal(projectId, { type: "symbol" })]
     );
-    const balance = balanceRetval ? String(scValToNative(balanceRetval)) : "0";
+    const balance = balanceRetval
+      ? decodeContractValue("simulateTransaction:get_balance", stroopAmountSchema, balanceRetval).toString()
+      : "0";
     const project = scValToNative(retval) as unknown;
     return project !== null && project !== undefined
       ? {
@@ -288,6 +309,17 @@ export async function fetchProjectById(projectId: string) {
         }
       : null;
   });
+  if (project === null || project === undefined || typeof project !== "object") return project;
+  // Expiration is off-chain metadata. A database outage must not hide the
+  // on-chain project, so reads degrade to "unknown"; writes still enforce
+  // expiry through assertProjectNotExpired, which fails closed.
+  let expiresAt: string | null = null;
+  try {
+    expiresAt = (await getProjectExpiration(projectId))?.expiresAt ?? null;
+  } catch (error) {
+    logger.warn("Project expiration unavailable", { projectId, error });
+  }
+  return { ...(project as Record<string, unknown>), expiresAt };
 }
 
 /**
@@ -337,6 +369,7 @@ export async function assertProjectOwner(projectId: string, owner: string): Prom
 }
 
 export async function buildLockProjectUnsignedXdr(input: LockProjectRequest) {
+  await assertProjectNotExpired(input.projectId);
   await assertProjectOwner(input.projectId, input.owner);
 
   const config = loadStellarConfig();
@@ -382,6 +415,7 @@ export async function buildLockProjectUnsignedXdr(input: LockProjectRequest) {
 }
 
 export async function buildDepositUnsignedXdr(input: DepositRequest) {
+  await assertProjectNotExpired(input.projectId);
   const project = await fetchProjectById(input.projectId);
   if (!project) {
     throw new RequestValidationError("Project not found");
@@ -436,6 +470,7 @@ export async function buildDepositUnsignedXdr(input: DepositRequest) {
 export async function buildUpdateCollaboratorsUnsignedXdr(
   input: UpdateCollaboratorsRequest
 ) {
+  await assertProjectNotExpired(input.projectId);
   await assertProjectOwner(input.projectId, input.owner);
 
   const config = loadStellarConfig();
@@ -486,10 +521,11 @@ export async function buildUpdateMetadataUnsignedXdr(input: {
   title: string;
   projectType: string;
 }) {
+  await assertProjectNotExpired(input.projectId);
   await assertProjectOwner(input.projectId, input.owner);
 
   const config = loadStellarConfig();
-  const server = new rpc.Server(config.sorobanRpcUrl, { allowHttp: true });
+  const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
@@ -717,6 +753,7 @@ export interface ClaimRequest {
  * current project balance at their own cadence.
  */
 export async function buildClaimUnsignedXdr(input: ClaimRequest) {
+  await assertProjectNotExpired(input.projectId);
   const { parseStellarAddress } = await import("./contract-helpers.js");
   parseStellarAddress(input.claimer, "claimer address");
 

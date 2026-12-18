@@ -164,8 +164,6 @@ If secret scanning detects a potential secret:
 
 ### `.gitleaksallow` Exceptions
 
-<!-- NOTE: Gitleaks does not read a file named `.gitleaksallow` by default. It uses `.gitleaksignore` for fingerprint exceptions and `.gitleaks.toml` for allowlist rules. Confirm which file your gitleaks config actually points to, and rename it here (and in the sections above) if needed. -->
-
 Place a `.gitleaksallow` file at the repository root to document approved false positives:
 
 ```
@@ -194,3 +192,5 @@ No deployment to staging or production proceeds if:
 - `docs/deployment.md`
 - `docs/backend-deploy.md`
 - `docs/runbooks/cicd-security.md`
+- `docs/runbooks/secret-rotation-procedure.md`
+- `runbooks/production-secret-rotation.md`

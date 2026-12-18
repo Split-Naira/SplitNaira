@@ -9,9 +9,12 @@ import { healthRouter, markStartupComplete, markShuttingDown } from "./routes/he
 import { opsRouter } from "./routes/ops.js";
 import { isMetricsEnabled, metricsRouter } from "./routes/metrics.js";
 import { splitsRouter } from "./routes/splits.js";
+import { projectLifecycleRouter } from "./routes/project-lifecycle.js";
 import { docsRouter } from "./routes/docs.js";
 import { usersRouter } from "./routes/users.js";
 import { authEmailRouter } from "./routes/auth-email.js";
+import { authAccountRouter } from "./routes/auth-account.js";
+import { authWalletRouter } from "./routes/auth-wallet.js";
 import { collaborationRouter } from "./routes/collaboration.js";
 import { transactionsRouter } from "./routes/transactions.js";
 import { eventsRouter, closeAllSseConnections } from "./routes/events.js";
@@ -40,7 +43,19 @@ import {
 import { auditAdminMutationsMiddleware } from "./middleware/audit-log.js";
 import { validateEnv, printEnvDiagnostics } from "./config/env.js";
 import { resolveCorsOrigins } from "./config/cors.js";
-import { initDatabase, closeDatabase } from "./services/database.js";
+import { initDatabase, closeDatabase, getDataSource } from "./services/database.js";
+import {
+  PayoutReconciliationWorker,
+  createPostgresLeaseStore,
+  loadPayoutReconcilerConfig,
+} from "./services/payout-reconciliation-worker.js";
+import { executeWithRetry, getStellarRpcServer, loadStellarConfig } from "./services/stellar.js";
+import {
+  DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+  DEFAULT_SHUTDOWN_FORCE_TIMEOUT_MS,
+  drainActiveTransactions,
+  runShutdownSequence,
+} from "./services/shutdown.js";
 import { logger } from "./services/logger.js";
 import {
   startEventListenerService,
@@ -48,6 +63,14 @@ import {
 } from "./services/EventListenerService.js";
 
 dotenv.config();
+
+/** Parses a non-negative millisecond env override, falling back when invalid. */
+function envMilliseconds(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
 
 export const app = express();
 
@@ -140,6 +163,7 @@ app.use("/users", (req, res, next) => {
   return writeLimiter(req, res, next);
 });
 app.use("/transactions", readLimiter);
+app.use("/transactions/recovery", writeLimiter);
 app.use("/notifications", readLimiter);
 app.use("/api/ledger", readLimiter);
 app.use("/events", sseConnectionLimiter);
@@ -152,10 +176,13 @@ app.use("/health", healthRouter);
 if (isMetricsEnabled()) {
   app.use("/metrics", metricsRouter);
 }
+app.use("/splits", projectLifecycleRouter);
 app.use("/splits", splitsRouter);
 app.use("/ops", opsRouter);
 app.use("/docs", docsRouter);
 app.use("/auth", authEmailRouter);
+app.use("/auth", authAccountRouter);
+app.use("/auth/wallet", authWalletRouter);
 app.use("/collaboration", collaborationRouter);
 app.use("/users", usersRouter);
 app.use("/transactions", transactionsRouter);
@@ -222,26 +249,81 @@ if (process.env.NODE_ENV !== "test") {
       validateEnv();
       await initDatabase();
       await startEventListenerService();
+
+      // Unattended payout-attempt reconciliation (#1734). Safe to run on every
+      // instance: rows are leased, so workers never check the same attempt.
+      const reconcilerConfig = loadPayoutReconcilerConfig();
+      const payoutReconciler = new PayoutReconciliationWorker(
+        {
+          dataSource: getDataSource(),
+          store: createPostgresLeaseStore(getDataSource()),
+          getTransaction: (txHash) =>
+            executeWithRetry(() => getStellarRpcServer().getTransaction(txHash), {
+              operation: "reconcilePayoutAttempt",
+            }),
+          networkPassphrase: loadStellarConfig().networkPassphrase,
+          logger,
+        },
+        reconcilerConfig,
+      );
+      payoutReconciler.start();
       markStartupComplete();
 
       const port = Number(process.env.PORT ?? 3001);
       const server = app.listen(port, () => { logger.info(`Server started on port ${port}`); });
 
+      let shutdownStarted = false;
       const shutdown = async (signal: NodeJS.Signals) => {
+        if (shutdownStarted) {
+          logger.warn(`Received ${signal} while already shutting down`);
+          return;
+        }
+        shutdownStarted = true;
         logger.info(`Received ${signal}. Shutting down...`);
-        // Flip readiness first so load balancers stop routing new traffic
-        // here immediately, well before DB/SSE/server teardown finishes.
-        markShuttingDown();
-        closeAllSseConnections();
-        stopEventListenerService();
-        await closeDatabase();
-        server.close((err?: Error) => {
-          if (err) { logger.error("Error during server close", { error: err }); process.exit(1); }
-          logger.info("Server closed cleanly");
-          process.exit(0);
-        });
-        const forceTimeoutMs = Number(process.env.SHUTDOWN_FORCE_TIMEOUT_MS ?? 10_000);
-        setTimeout(() => { logger.warn("Force exiting after timeout"); process.exit(1); }, forceTimeoutMs).unref();
+
+        try {
+          const result = await runShutdownSequence(
+            {
+              // Flip readiness first so load balancers stop routing new traffic
+              // here immediately, well before DB/SSE/server teardown finishes.
+              markShuttingDown,
+              closeSseConnections: () => { closeAllSseConnections(); },
+              stopEventListener: () => {
+                stopEventListenerService();
+                // In-flight checks finish inside drainTransactions below.
+                void payoutReconciler.stop();
+              },
+              closeServer: () => new Promise<void>((resolve, reject) => {
+                server.close((err?: Error) => {
+                  if (err) { reject(err); return; }
+                  logger.info("Server closed cleanly");
+                  resolve();
+                });
+              }),
+              drainTransactions: (timeoutMs) => drainActiveTransactions({ timeoutMs }),
+              closeDatabase,
+              forceExit: (code) => process.exit(code),
+              log: (level, message, meta) => { logger[level](message, meta); },
+            },
+            {
+              drainTimeoutMs: envMilliseconds(
+                "SHUTDOWN_DRAIN_TIMEOUT_MS",
+                DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+              ),
+              forceTimeoutMs: envMilliseconds(
+                "SHUTDOWN_FORCE_TIMEOUT_MS",
+                DEFAULT_SHUTDOWN_FORCE_TIMEOUT_MS,
+              ),
+            },
+          );
+
+          if (result.forced) {
+            logger.warn("Force exit completed before graceful shutdown finished");
+          }
+        } catch (error) {
+          logger.error("Error during shutdown", { error });
+          process.exit(1);
+        }
       };
 
       process.on("SIGINT", shutdown);

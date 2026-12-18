@@ -52,6 +52,14 @@ export function ProjectCard({
               Locked
             </span>
           )}
+          {project.archived && (
+            <span
+              data-testid="project-card-archived-badge"
+              className="shrink-0 whitespace-nowrap rounded-full border border-amber-400/20 bg-amber-400/10 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-amber-200"
+            >
+              Archived
+            </span>
+          )}
           {distributionPaused && (
             <span
               data-testid="project-card-paused-badge"
@@ -86,7 +94,7 @@ export function ProjectCard({
                 e.stopPropagation();
                 onDistribute();
               }}
-              disabled={Number(project.balance) <= 0 || distributionPaused}
+              disabled={Number(project.balance) <= 0 || distributionPaused || project.archived === true}
               aria-describedby={distributionPaused ? pausedNoteId : undefined}
               className="premium-button rounded-2xl bg-greenBright py-3 px-6 text-xs font-black uppercase tracking-[0.3em] text-[#0a0a09] shadow-xl shadow-greenBright/10 disabled:opacity-30"
             >

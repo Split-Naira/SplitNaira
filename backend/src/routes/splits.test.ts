@@ -5,7 +5,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { splitsRouter } from "./splits.js";
 import { requestIdMiddleware } from "../middleware/request-id.js";
 import { errorHandler, notFoundHandler } from "../middleware/error.js";
-import { invalidateCacheByPrefix } from "../services/stellar.js";
+import { getCached, invalidateCacheByPrefix, setCached } from "../services/stellar.js";
+import { resetReadCacheForTests } from "../services/read-cache.js";
 
 const getAccountMock = vi.fn();
 const prepareTransactionMock = vi.fn();
@@ -19,7 +20,17 @@ const serverMock = {
   getEvents: getEventsMock,
 };
 
-vi.mock("@stellar/stellar-sdk", () => {
+// The expiration store is off-chain (Postgres); these route tests run without
+// a database, so model every project as non-expiring.
+vi.mock("../services/project-expiration.js", () => ({
+  assertProjectNotExpired: vi.fn().mockResolvedValue(undefined),
+  getProjectExpiration: vi.fn().mockResolvedValue(undefined),
+  recordSplitCreated: vi.fn().mockResolvedValue(undefined),
+  configureProjectExpiration: vi.fn().mockResolvedValue({ expiresAt: null }),
+}));
+
+vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
+  const { StrKey } = await importOriginal<typeof import("@stellar/stellar-sdk")>();
   class ScMapEntry {
     key: unknown;
     val: unknown;
@@ -30,6 +41,8 @@ vi.mock("@stellar/stellar-sdk", () => {
   }
 
   return {
+    // Real StrKey: env and address validation depend on its checksum logic.
+    StrKey,
     Address: {
       fromString: vi.fn((address: string) => {
         if (!/^[GC][A-Z0-9_]+$/.test(address)) throw new Error("invalid address");
@@ -39,27 +52,33 @@ vi.mock("@stellar/stellar-sdk", () => {
       }),
     },
     BASE_FEE: 100,
-    Contract: vi.fn().mockImplementation(function () { return {
-      call: (method: string, ...args: unknown[]) => ({ method, args }),
-    }; }),
-    TransactionBuilder: vi.fn().mockImplementation(function () { return {
-      addOperation: function (op: unknown) {
-        this.op = op;
-        return this;
-      },
-      setTimeout: function () {
-        return this;
-      },
-      build: function () {
-        return { preparedOperation: this.op };
-      },
-    }; }),
+    Contract: vi.fn().mockImplementation(function () {
+      return {
+        call: (method: string, ...args: unknown[]) => ({ method, args }),
+      };
+    }),
+    TransactionBuilder: vi.fn().mockImplementation(function () {
+      return {
+        addOperation: function (op: unknown) {
+          this.op = op;
+          return this;
+        },
+        setTimeout: function () {
+          return this;
+        },
+        build: function () {
+          return { preparedOperation: this.op };
+        },
+      };
+    }),
     nativeToScVal: vi.fn((value: unknown) => ({
       toXDR: () => `MOCKED_XDR_${value}`,
     })),
     scValToNative: vi.fn((value: unknown) => value),
     rpc: {
-      Server: vi.fn().mockImplementation(function () { return serverMock; }),
+      Server: vi.fn().mockImplementation(function () {
+        return serverMock;
+      }),
     },
     xdr: {
       ScVal: {
@@ -86,17 +105,60 @@ beforeAll(() => {
   process.env.HORIZON_URL = "https://horizon.test";
   process.env.SOROBAN_RPC_URL = "https://soroban.test";
   process.env.SOROBAN_NETWORK_PASSPHRASE = "Test SDF Network";
-  process.env.CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  process.env.CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
   process.env.SIMULATOR_ACCOUNT = "GTESTSIMULATOR";
   process.env.DATABASE_URL = "https://example.com/postgres";
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Reads go through a shared cache; start every test from a cold cache so
+  // one test's simulated RPC responses never answer another's request.
+  resetReadCacheForTests();
 });
 
 describe("splits routes integration", () => {
+  it("rejects missing required create fields with field-level validation details", async () => {
+    const response = await request(createApp())
+      .post("/splits")
+      .send({ projectId: "project_1" })
+      .expect(400);
+
+    expect(response.body).toMatchObject({
+      error: "validation_error",
+      message: "Invalid request payload.",
+    });
+    expect(response.body.details.fieldErrors).toHaveProperty("owner");
+    expect(getAccountMock).not.toHaveBeenCalled();
+  });
+
+  it("returns an actionable conflict when the project ID already exists", async () => {
+    simulateTransactionMock.mockResolvedValueOnce({ result: { retval: true } });
+    const response = await request(createApp())
+      .post("/splits")
+      .send({
+        owner: "GOWNER",
+        projectId: "project_1",
+        title: "Project 1",
+        projectType: "token",
+        token: "GTOKENADDRESS",
+        collaborators: [
+          { address: "GCOLLAB1", alias: "A", basisPoints: 5000 },
+          { address: "GCOLLAB2", alias: "B", basisPoints: 5000 },
+        ],
+      })
+      .expect(409);
+
+    expect(response.body).toMatchObject({
+      code: "PROJECT_EXISTS",
+      message: expect.stringContaining("Choose a unique project ID"),
+      details: { remediation: { action: "Change Project ID" } },
+    });
+    expect(getAccountMock).toHaveBeenCalledWith("GTESTSIMULATOR");
+  });
+
   it("creates a split project", async () => {
+    simulateTransactionMock.mockResolvedValueOnce({ result: { retval: false } });
     getAccountMock.mockResolvedValue({ accountId: "GOWNER" });
     prepareTransactionMock.mockResolvedValue({
       toXDR: () => "XDR_CREATE",
@@ -118,15 +180,12 @@ describe("splits routes integration", () => {
       ],
     };
 
-    const response = await request(app)
-      .post("/splits")
-      .send(createPayload)
-      .expect(200);
+    const response = await request(app).post("/splits").send(createPayload).expect(200);
 
     expect(response.body).toMatchObject({
       xdr: "XDR_CREATE",
       metadata: {
-        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
         networkPassphrase: "Test SDF Network",
         sourceAccount: "GOWNER",
         operation: "create_project",
@@ -138,6 +197,8 @@ describe("splits routes integration", () => {
 
   it("locks a split project", async () => {
     mockOnChainProjectOwner("GOWNER");
+    setCached("project:project_1", { owner: "GOWNER", locked: false });
+    setCached("list_projects:0:10", [{ projectId: "project_1" }]);
     getAccountMock.mockResolvedValue({ accountId: "GOWNER" });
     prepareTransactionMock.mockResolvedValue({
       toXDR: () => "XDR_LOCK",
@@ -161,6 +222,8 @@ describe("splits routes integration", () => {
     });
 
     expect(getAccountMock).toHaveBeenCalledWith("GOWNER");
+    expect(getCached("project:project_1")).toBeUndefined();
+    expect(getCached("list_projects:0:10")).toBeUndefined();
   });
 
   it("builds distribute transaction", async () => {
@@ -203,9 +266,7 @@ describe("splits routes integration", () => {
 
     const app = createApp();
 
-    const response = await request(app)
-      .get("/splits?start=0&limit=10")
-      .expect(200);
+    const response = await request(app).get("/splits?start=0&limit=10").expect(200);
 
     expect(response.body).toMatchObject({
       projects: [{ projectId: "project_1" }, { projectId: "project_2" }],
@@ -230,9 +291,7 @@ describe("splits routes integration", () => {
     const app = createApp();
 
     const cursor = Buffer.from("2").toString("base64");
-    const response = await request(app)
-      .get(`/splits?cursor=${cursor}&limit=2`)
-      .expect(200);
+    const response = await request(app).get(`/splits?cursor=${cursor}&limit=2`).expect(200);
 
     expect(response.body).toMatchObject({
       projects: [{ projectId: "project_3" }, { projectId: "project_4" }],
@@ -256,9 +315,7 @@ describe("splits routes integration", () => {
     const app = createApp();
 
     const cursor = Buffer.from("9").toString("base64");
-    const response = await request(app)
-      .get(`/splits?cursor=${cursor}&limit=5`)
-      .expect(200);
+    const response = await request(app).get(`/splits?cursor=${cursor}&limit=5`).expect(200);
 
     expect(response.body.projects).toHaveLength(1);
     expect(response.body.nextCursor).toBeNull();
@@ -267,9 +324,7 @@ describe("splits routes integration", () => {
   it("rejects invalid cursor with 400", async () => {
     const app = createApp();
 
-    const response = await request(app)
-      .get("/splits?cursor=invalid!!")
-      .expect(400);
+    const response = await request(app).get("/splits?cursor=invalid!!").expect(400);
 
     expect(response.body.error).toBeTruthy();
   });
@@ -290,14 +345,79 @@ describe("splits routes integration", () => {
 
     const app = createApp();
 
+    // Regression: the controller parsed the whole params object with the
+    // projectId string schema, so every lookup failed with 400.
     const response = await request(app).get("/splits/project_1").expect(200);
+
+    expect(response.body).toMatchObject({
+      projectId: "project_1",
+      title: "Project 1",
+      balance: "123",
+      // Off-chain enrichments: unknown here because no expiry or payouts exist.
+      expiresAt: null,
+    });
+    expect(response.body).toHaveProperty("participantPaymentStatuses");
+    expect(getAccountMock).toHaveBeenCalledWith("GTESTSIMULATOR");
+  });
+
+  it("returns only the allowlisted public summary for a locked project", async () => {
+    getAccountMock.mockResolvedValue({ accountId: "GSIM" });
+    simulateTransactionMock
+      .mockResolvedValueOnce({
+        result: {
+          retval: {
+            projectId: "project_1",
+            title: "Project 1",
+            projectType: "music",
+            owner: "GPRIVATEOWNER",
+            token: "CPRIVATETOKEN",
+            collaborators: [
+              { address: "GPRIVATECOLLABORATOR", alias: "Producer", basis_points: 6000 },
+            ],
+            locked: true,
+            totalDistributed: "999999",
+          },
+        },
+      })
+      .mockResolvedValueOnce({ result: { retval: 123 } });
+
+    const response = await request(createApp()).get("/splits/project_1/public-summary").expect(200);
 
     expect(response.body).toEqual({
       projectId: "project_1",
       title: "Project 1",
-      balance: "123",
+      projectType: "music",
+      locked: true,
+      collaborators: [{ alias: "Producer", basisPoints: 6000 }],
     });
-    expect(getAccountMock).toHaveBeenCalledWith("GTESTSIMULATOR");
+    expect(response.headers["cache-control"]).toContain("public, max-age=30");
+    expect(JSON.stringify(response.body)).not.toContain("GPRIVATE");
+    expect(JSON.stringify(response.body)).not.toContain("999999");
+  });
+
+  it("does not reveal a public summary for an unlocked project", async () => {
+    getAccountMock.mockResolvedValue({ accountId: "GSIM" });
+    simulateTransactionMock
+      .mockResolvedValueOnce({ result: { retval: { projectId: "project_1", locked: false } } })
+      .mockResolvedValueOnce({ result: { retval: 0 } });
+
+    const response = await request(createApp()).get("/splits/project_1/public-summary").expect(404);
+
+    expect(response.body.message).toBe("Public project summary not found.");
+  });
+
+  it("rejects malformed public-summary project IDs before making RPC calls", async () => {
+    const response = await request(createApp()).get("/splits/not-valid!/public-summary").expect(400);
+
+    expect(response.body.error).toBe("validation_error");
+    expect(simulateTransactionMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a malformed project id with 400 before touching the RPC", async () => {
+    const response = await request(createApp()).get("/splits/not-valid!").expect(400);
+
+    expect(response.body.error).toBe("validation_error");
+    expect(simulateTransactionMock).not.toHaveBeenCalled();
   });
 
   it("reads admin allowlist state", async () => {
@@ -321,9 +441,7 @@ describe("splits routes integration", () => {
 
     const app = createApp();
 
-    const response = await request(app)
-      .get("/splits/admin/allowlist?start=0&limit=25")
-      .expect(200);
+    const response = await request(app).get("/splits/admin/allowlist?start=0&limit=25").expect(200);
 
     expect(response.body).toEqual({
       admin: "GADMIN",
@@ -353,7 +471,7 @@ describe("splits routes integration", () => {
     expect(response.body).toMatchObject({
       xdr: "XDR_ALLOW_TOKEN",
       metadata: {
-        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
         networkPassphrase: "Test SDF Network",
         sourceAccount: "GADMIN",
         operation: "allow_token",
@@ -381,7 +499,7 @@ describe("splits routes integration", () => {
     expect(response.body).toMatchObject({
       xdr: "XDR_DISALLOW_TOKEN",
       metadata: {
-        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
         networkPassphrase: "Test SDF Network",
         sourceAccount: "GADMIN",
         operation: "disallow_token",
@@ -488,6 +606,9 @@ describe("splits routes integration", () => {
   });
 
   it("retrieves history filtered and sorted", async () => {
+    // Soroban RPC returns 64-char hex hashes; history events are validated (#1494).
+    const TX_HASH_1 = "1f".repeat(32);
+    const TX_HASH_2 = "2f".repeat(32);
     getAccountMock.mockResolvedValue({ accountId: "GSIM" });
 
     getEventsMock
@@ -495,7 +616,7 @@ describe("splits routes integration", () => {
         events: [
           {
             value: [2, 100],
-            txHash: "TX2",
+            txHash: TX_HASH_2,
             ledgerClosedAt: "2025-01-02T00:00:00Z",
             id: "round-2",
           },
@@ -505,7 +626,7 @@ describe("splits routes integration", () => {
         events: [
           {
             value: ["GUSER", 50],
-            txHash: "TX1",
+            txHash: TX_HASH_1,
             ledgerClosedAt: "2025-01-01T00:00:00Z",
             id: "payment-1",
           },
@@ -514,9 +635,7 @@ describe("splits routes integration", () => {
 
     const app = createApp();
 
-    const response = await request(app)
-      .get("/splits/project_1/history")
-      .expect(200);
+    const response = await request(app).get("/splits/project_1/history").expect(200);
 
     expect(response.body).toEqual({
       items: [
@@ -524,7 +643,7 @@ describe("splits routes integration", () => {
           type: "round",
           round: 2,
           amount: "100",
-          txHash: "TX2",
+          txHash: TX_HASH_2,
           ledgerCloseTime: "2025-01-02T00:00:00Z",
           id: "round-2",
         },
@@ -532,7 +651,7 @@ describe("splits routes integration", () => {
           type: "payment",
           recipient: "GUSER",
           amount: "50",
-          txHash: "TX1",
+          txHash: TX_HASH_1,
           ledgerCloseTime: "2025-01-01T00:00:00Z",
           id: "payment-1",
         },
@@ -555,9 +674,13 @@ describe("splits routes integration", () => {
  */
 function mockOnChainProjectOwner(owner: string) {
   invalidateCacheByPrefix("project:");
-  simulateTransactionMock.mockResolvedValue({
-    result: { retval: { owner, locked: false, collaborators: [] } },
-  });
+  simulateTransactionMock.mockImplementation(
+    async (tx: { preparedOperation?: { method?: string } }) =>
+      // fetchProjectById also reads the balance, which must decode as i128.
+      tx?.preparedOperation?.method === "get_balance"
+        ? { result: { retval: 0n } }
+        : { result: { retval: { owner, locked: false, collaborators: [] } } },
+  );
 }
 
 describe("Issue #174: lock & update permissions and owner gating", () => {
@@ -592,10 +715,7 @@ describe("Issue #174: lock & update permissions and owner gating", () => {
 
   it("lock route rejects missing owner with 400 validation_error", async () => {
     const app = createApp();
-    const response = await request(app)
-      .post("/splits/proj_a/lock")
-      .send({})
-      .expect(400);
+    const response = await request(app).post("/splits/proj_a/lock").send({}).expect(400);
 
     expect(response.body.error).toBe("validation_error");
     expect(getAccountMock).not.toHaveBeenCalled();
@@ -711,9 +831,7 @@ describe("Issue #174: lock & update permissions and owner gating", () => {
       .put("/splits/proj_a/collaborators")
       .send({
         owner: VALID_OWNER,
-        collaborators: [
-          { address: VALID_COLLAB_A, alias: "A", basisPoints: 10000 },
-        ],
+        collaborators: [{ address: VALID_COLLAB_A, alias: "A", basisPoints: 10000 }],
       })
       .expect(400);
 
@@ -784,9 +902,7 @@ describe("Issue #174: lock & update permissions and owner gating", () => {
     expect(lockRes.body.metadata.sourceAccount).toBe(VALID_OWNER);
 
     // All 3 ops called getAccount with the same owner address
-    const ownerCalls = getAccountMock.mock.calls.filter(
-      (call) => call[0] === VALID_OWNER,
-    );
+    const ownerCalls = getAccountMock.mock.calls.filter((call) => call[0] === VALID_OWNER);
     expect(ownerCalls.length).toBe(3);
   });
 });
@@ -812,18 +928,26 @@ describe("Issue #1092: project ownership validation on owner-gated mutations", (
     {
       name: "PUT /:projectId/collaborators",
       send: (app: express.Express, owner: string) =>
-        request(app).put("/splits/proj_own/collaborators").send({ owner, collaborators: COLLABORATORS }),
+        request(app)
+          .put("/splits/proj_own/collaborators")
+          .send({ owner, collaborators: COLLABORATORS }),
     },
     {
       name: "PATCH /:projectId/metadata",
       send: (app: express.Express, owner: string) =>
-        request(app).patch("/splits/proj_own/metadata").send({ owner, title: "Renamed", projectType: "music" }),
+        request(app)
+          .patch("/splits/proj_own/metadata")
+          .send({ owner, title: "Renamed", projectType: "music" }),
     },
   ];
 
   beforeEach(() => {
     getAccountMock.mockImplementation(async (address: string) => ({ accountId: address }));
-    prepareTransactionMock.mockResolvedValue({ toXDR: () => "XDR_OWNER_OK", sequence: "1", fee: "100" });
+    prepareTransactionMock.mockResolvedValue({
+      toXDR: () => "XDR_OWNER_OK",
+      sequence: "1",
+      fee: "100",
+    });
     mockOnChainProjectOwner(OWNER);
   });
 
@@ -898,9 +1022,13 @@ describe("Issue #1092: project ownership validation on owner-gated mutations", (
 
 describe("admin contract-state read routes", () => {
   it("GET /splits/admin/status returns admin address and pause status", async () => {
-    simulateTransactionMock.mockResolvedValue({
-      result: { retval: "GADMIN" },
-    });
+    // Each contract read gets a value of its own type (#1494 rejects a
+    // non-boolean pause flag). Reset first so values queued by earlier tests
+    // can't leak in.
+    simulateTransactionMock.mockReset();
+    simulateTransactionMock.mockImplementation(async (tx: { preparedOperation: { method: string } }) => ({
+      result: { retval: tx.preparedOperation.method === "is_distributions_paused" ? false : "GADMIN" },
+    }));
     getAccountMock.mockResolvedValue({ accountId: "GTESTSIMULATOR" });
 
     const app = createApp();
@@ -918,9 +1046,7 @@ describe("admin contract-state read routes", () => {
 
     const app = createApp();
     const token = "CTOKEN00000000000000000000000000000000000000000000000001";
-    const res = await request(app)
-      .get(`/splits/admin/is-token-allowed?token=${token}`)
-      .expect(200);
+    const res = await request(app).get(`/splits/admin/is-token-allowed?token=${token}`).expect(200);
 
     expect(res.body).toMatchObject({ token });
     expect(res.body).toHaveProperty("isAllowed");
@@ -928,9 +1054,7 @@ describe("admin contract-state read routes", () => {
 
   it("GET /splits/admin/is-token-allowed returns 400 for a missing token param", async () => {
     const app = createApp();
-    const res = await request(app)
-      .get("/splits/admin/is-token-allowed")
-      .expect(400);
+    const res = await request(app).get("/splits/admin/is-token-allowed").expect(400);
     expect(res.body.error).toBe("validation_error");
   });
 
@@ -952,10 +1076,8 @@ describe("admin contract-state read routes", () => {
 // ============================================================
 
 describe("unallocated token recovery routes", () => {
-  const VALID_ADMIN =
-    "GADMIN00000000000000000000000000000000000000000000000001";
-  const VALID_TOKEN =
-    "CTOKEN00000000000000000000000000000000000000000000000001";
+  const VALID_ADMIN = "GADMIN00000000000000000000000000000000000000000000000001";
+  const VALID_TOKEN = "CTOKEN00000000000000000000000000000000000000000000000001";
   const VALID_TO = "GRECOVER0000000000000000000000000000000000000000000000001";
 
   it("GET /splits/admin/unallocated returns recoverable balance for a valid token", async () => {
@@ -1079,10 +1201,7 @@ describe("POST /splits/:projectId/claim", () => {
 
   it("returns 400 when claimer is missing", async () => {
     const app = createApp();
-    const res = await request(app)
-      .post("/splits/test_project/claim")
-      .send({})
-      .expect(400);
+    const res = await request(app).post("/splits/test_project/claim").send({}).expect(400);
 
     expect(res.body.error).toBe("validation_error");
   });

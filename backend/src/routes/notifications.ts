@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authJwtMiddleware } from "../middleware/auth-jwt.js";
+import { sendErrorResponse } from "../middleware/error.js";
 import {
   MANDATORY_CATEGORIES,
   PREFERENCE_CATEGORIES,
@@ -17,6 +18,7 @@ import {
   markAllRead,
   markRead,
 } from "../services/notifications.service.js";
+import { serializeNotification } from "../lib/notification-metadata.js";
 
 export const notificationsRouter = Router();
 
@@ -182,10 +184,7 @@ notificationsRouter.post(
       if (!updated) {
         // Also the answer when the notification belongs to someone else:
         // distinguishing "not yours" from "not found" would leak existence.
-        return res.status(404).json({
-          error: "not_found",
-          message: "Notification not found.",
-        });
+        return sendErrorResponse(res, 404, "not_found", "Notification not found.");
       }
 
       return res.status(200).json(serialize(updated));
@@ -213,30 +212,7 @@ notificationsRouter.post(
   },
 );
 
-/** Shapes a notification for the API, linking it to its resource. */
-function serialize(notification: {
-  id: string;
-  category: string;
-  title: string;
-  body: string;
-  resourceType: string | null;
-  resourceId: string | null;
-  metadata: Record<string, unknown> | null;
-  readAt: Date | null;
-  createdAt: Date;
-}) {
-  return {
-    id: notification.id,
-    category: notification.category,
-    title: notification.title,
-    body: notification.body,
-    resource:
-      notification.resourceType && notification.resourceId
-        ? { type: notification.resourceType, id: notification.resourceId }
-        : null,
-    metadata: notification.metadata,
-    read: notification.readAt !== null,
-    readAt: notification.readAt?.toISOString() ?? null,
-    createdAt: notification.createdAt.toISOString(),
-  };
+/** Shapes a notification for the API using the allowlisted metadata/link builder. */
+function serialize(notification: Parameters<typeof serializeNotification>[0]) {
+  return serializeNotification(notification);
 }

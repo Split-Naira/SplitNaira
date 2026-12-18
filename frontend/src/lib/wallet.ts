@@ -3,7 +3,11 @@
 import { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
 
 
-export { createSorobanRpcServer, submitSorobanTransactionAndPoll } from "./soroban-transaction";
+export {
+  createSorobanRpcServer,
+  sendSorobanTransaction,
+  submitSorobanTransactionAndPoll,
+} from "./soroban-transaction";
 
 export interface WalletState {
   connected: boolean;
@@ -67,4 +71,16 @@ export async function signWithWallet(xdr: string, networkPassphrase: string): Pr
     throw new Error("Wallet did not return a signed transaction.");
   }
   return signedTxXdr;
+}
+
+/**
+ * Signs an arbitrary UTF-8 message (used for the wallet sign-in challenge).
+ * Returns the base64 signature the wallet produced.
+ */
+export async function signMessageWithWallet(message: string, address: string): Promise<string> {
+  const { signedMessage } = await StellarWalletsKit.signMessage(message, { address });
+  if (!signedMessage) {
+    throw new Error("Wallet did not return a signed message.");
+  }
+  return signedMessage;
 }

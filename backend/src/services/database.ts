@@ -3,16 +3,51 @@ import { DataSource, type QueryRunner } from "typeorm";
 import { getEnv } from "../config/env.js";
 import { User } from "../entities/User.js";
 import { TransactionRecord } from "../entities/Transaction.js";
+import { TransactionAttempt } from "../entities/TransactionAttempt.js";
 import { ServiceState } from "../entities/ServiceState.js";
 import { AuditLog } from "../entities/AuditLog.js";
 import { LedgerBlock } from "../entities/LedgerBlock.js";
+import { EmailVerificationToken } from "../entities/EmailVerificationToken.js";
 import { SplitCancellation } from "../entities/SplitCancellation.js";
+import { ProjectArchival } from "../entities/ProjectArchival.js";
 import { NotificationPreference } from "../entities/NotificationPreference.js";
 import { Notification } from "../entities/Notification.js";
+import { ProjectEditHistory } from "../entities/ProjectEditHistory.js";
 import { logger } from "./logger.js";
+
+/** Every entity the app persists. A file in src/entities missing here is a schema convention violation. */
+export const ENTITIES = [
+  User,
+  TransactionRecord,
+  TransactionAttempt,
+  ServiceState,
+  AuditLog,
+  LedgerBlock,
+  SplitCancellation,
+  ProjectArchival,
+  NotificationPreference,
+  Notification,
+  ProjectEditHistory,
+  EmailVerificationToken,
+];
 
 let AppDataSource: DataSource | null = null;
 let initializationPromise: Promise<DataSource> | null = null;
+
+// Issue #1638: shutdown needs to know whether pooled connections are still
+// inside an open transaction before the pool is destroyed.
+let activeTransactionCount = 0;
+
+export function getActiveTransactionCount(): number {
+  return activeTransactionCount;
+}
+
+export function resetActiveTransactionCountForTests(): void {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("resetActiveTransactionCountForTests is only available in test mode.");
+  }
+  activeTransactionCount = 0;
+}
 
 export function createDataSource(): DataSource {
   const env = getEnv();
@@ -41,12 +76,16 @@ export function createDataSource(): DataSource {
     entities: [
       User,
       TransactionRecord,
+      TransactionAttempt,
       ServiceState,
       AuditLog,
       LedgerBlock,
       SplitCancellation,
+      ProjectArchival,
       NotificationPreference,
-    Notification
+      Notification,
+      ProjectEditHistory,
+      EmailVerificationToken,
     ],
     migrations: ["src/migrations/*.ts"],
     migrationsTableName: "migrations",
@@ -168,6 +207,7 @@ export async function withTransaction<T>(
       throw error;
     }
 
+    activeTransactionCount++;
     try {
       const result = await callback(queryRunner);
       await queryRunner.commitTransaction();
@@ -184,18 +224,32 @@ export async function withTransaction<T>(
       }
     } finally {
       await releaseSafely(queryRunner);
+      // Decrement only after the connection is back in the pool: draining must
+      // not let closeDatabase() race a release that is still in flight.
+      activeTransactionCount = Math.max(0, activeTransactionCount - 1);
     }
   }
 }
 
+/**
+ * Close the pool on shutdown (Issue #1471).
+ *
+ * The data source is unregistered *before* `destroy()` runs, so a request that
+ * arrives mid-shutdown fails fast with "Database not initialized" instead of
+ * checking a connection out of a pool that is being torn down. If `destroy()`
+ * rejects, the error still propagates, but module state is already cleared so
+ * a later `initDatabase()` starts from a fresh pool.
+ */
 export async function closeDatabase(): Promise<void> {
   if (initializationPromise && !AppDataSource?.isInitialized) {
     try { await initializationPromise; } catch { /* ignore */ }
   }
-  if (AppDataSource?.isInitialized) {
-    await AppDataSource.destroy();
-    logger.info("Database connection closed");
-  }
+  const dataSource = AppDataSource;
   AppDataSource = null;
   initializationPromise = null;
+
+  if (dataSource?.isInitialized) {
+    await dataSource.destroy();
+    logger.info("Database connection closed");
+  }
 }
