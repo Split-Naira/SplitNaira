@@ -75,6 +75,19 @@ describe("RpcProviderHealthPolicy", () => {
     );
   });
 
+  it("rejects credentials and remote plain HTTP endpoints but allows loopback http", () => {
+    expect(() => parseRpcProviderUrls("https://user:pass@rpc.example")).toThrow(
+      "Soroban RPC provider URLs must not include credentials",
+    );
+    expect(() => parseRpcProviderUrls("http://rpc.example")).toThrow(
+      "Soroban RPC provider URLs may use http only for loopback hosts",
+    );
+    expect(parseRpcProviderUrls("http://localhost:8000", "http://127.0.0.1:8001")).toEqual([
+      "http://localhost:8000",
+      "http://127.0.0.1:8001",
+    ]);
+  });
+
   it("rejects recording health for an unconfigured provider", () => {
     const policy = new RpcProviderHealthPolicy([PRIMARY]);
     expect(() => policy.recordFailure("https://rpc-unknown.example")).toThrow(

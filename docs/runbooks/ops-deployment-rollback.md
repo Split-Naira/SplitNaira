@@ -31,6 +31,7 @@ CONTRACT_ID=C... NETWORK=testnet ./scripts/sync-contracts.sh --non-interactive
 - [ ] `contracts/target/.../splitnaira_contract.wasm` exists
 - [ ] `CONTRACT_ID` matches target network (testnet vs mainnet)
 - [ ] Backend `CONTRACT_ID` and frontend `NEXT_PUBLIC_CONTRACT_ID` match
+- [ ] `HORIZON_URL` / `SOROBAN_RPC_URL` (+ backups) are `https://` in production (HTTP only for localhost/127.0.0.1/[::1] in dev)
 - [ ] Database migrations applied (`npm run migration:run -w backend`)
 - [ ] `GET /ops/mainnet-readiness` returns `ready` and no missing production config issues
 

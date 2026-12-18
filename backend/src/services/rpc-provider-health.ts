@@ -41,6 +41,12 @@ export class RpcProviderHealthPolicy {
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
         throw new Error("Soroban RPC provider URLs must use HTTP or HTTPS");
       }
+      if (parsed.username || parsed.password) {
+        throw new Error("Soroban RPC provider URLs must not include credentials");
+      }
+      if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
+        throw new Error("Soroban RPC provider URLs may use http only for loopback hosts");
+      }
     }
 
     this.providers = uniqueUrls.map((url) => ({
@@ -94,12 +100,35 @@ export class RpcProviderHealthPolicy {
   }
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
 /** Parse a comma-separated endpoint list without exposing URL values in errors. */
 export function parseRpcProviderUrls(primary: string, backups?: string): string[] {
   const urls = [primary, ...(backups ?? "").split(",")].map((url) => url.trim()).filter(Boolean);
   const unique = [...new Set(urls)];
   if (unique.length === 0) {
     throw new Error("SOROBAN_RPC_URL must configure at least one provider");
+  }
+  for (const url of unique) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new Error("Soroban RPC provider URLs must be valid URLs");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("Soroban RPC provider URLs must use HTTP or HTTPS");
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error("Soroban RPC provider URLs must not include credentials");
+    }
+    if (parsed.protocol === "http:" && !isLoopbackHostname(parsed.hostname)) {
+      throw new Error("Soroban RPC provider URLs may use http only for loopback hosts");
+    }
   }
   return unique;
 }

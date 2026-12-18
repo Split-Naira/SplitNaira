@@ -25,6 +25,7 @@ const VALID_ENV: Record<string, string> = {
 };
 
 const REQUIRED_KEYS = Object.keys(VALID_ENV);
+const EXTRA_ENV_KEYS = ["SOROBAN_RPC_BACKUP_URLS"];
 let savedEnv: Record<string, string | undefined>;
 
 // ─── Setup / teardown ─────────────────────────────────────────────────────────
@@ -32,7 +33,7 @@ let savedEnv: Record<string, string | undefined>;
 beforeEach(() => {
   clearEnvCache();
   savedEnv = {};
-  for (const key of REQUIRED_KEYS) {
+  for (const key of [...REQUIRED_KEYS, ...EXTRA_ENV_KEYS]) {
     savedEnv[key] = process.env[key];
     delete process.env[key];
   }
@@ -132,6 +133,68 @@ describe("validateEnv()", () => {
     Object.assign(process.env, { ...VALID_ENV, SOROBAN_RPC_URL: "not-a-url" });
 
     expect(() => validateEnv()).toThrowError(/SOROBAN_RPC_URL/);
+  });
+
+  it("rejects remote HTTP Stellar endpoints in production", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "production",
+      CORS_ORIGIN: "https://app.splitnaira.com",
+      PAYMENTS_ADMIN_API_KEY: "super-secret-admin-key",
+      HORIZON_URL: "http://horizon.example.com",
+    });
+
+    expect(() => validateEnv()).toThrowError(/HORIZON_URL.*https in production/);
+  });
+
+  it("rejects credentials in Stellar endpoint URLs", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      SOROBAN_RPC_URL: "https://user:pass@soroban-testnet.stellar.org",
+    });
+
+    expect(() => validateEnv()).toThrowError(/SOROBAN_RPC_URL.*must not include URL credentials/);
+  });
+
+  it("allows localhost HTTP Stellar endpoints in development", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "development",
+      HORIZON_URL: "http://localhost:8000",
+      SOROBAN_RPC_URL: "http://127.0.0.1:8000/rpc",
+    });
+
+    const env = validateEnv();
+    expect(env.HORIZON_URL).toBe("http://localhost:8000");
+    expect(env.SOROBAN_RPC_URL).toBe("http://127.0.0.1:8000/rpc");
+  });
+
+  it("rejects malformed or insecure backup RPC URLs", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      SOROBAN_RPC_BACKUP_URLS: "https://backup.example.com, ftp://bad.example.com",
+    });
+    expect(() => validateEnv()).toThrowError(/SOROBAN_RPC_BACKUP_URLS.*http or https/);
+  });
+
+  it("rejects remote HTTP backup RPC URLs in production but allows loopback in development", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "production",
+      CORS_ORIGIN: "https://app.splitnaira.com",
+      PAYMENTS_ADMIN_API_KEY: "super-secret-admin-key",
+      SOROBAN_RPC_BACKUP_URLS: "https://backup.example.com,http://rpc.internal.example.com",
+    });
+    expect(() => validateEnv()).toThrowError(/SOROBAN_RPC_BACKUP_URLS.*https in production/);
+
+    clearEnvCache();
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "development",
+      SOROBAN_RPC_BACKUP_URLS: "http://localhost:8001, http://127.0.0.1:8002",
+    });
+    const env = validateEnv();
+    expect(env.SOROBAN_RPC_BACKUP_URLS).toBe("http://localhost:8001, http://127.0.0.1:8002");
   });
 
   it("lists all missing vars in a single error when multiple are absent", () => {
