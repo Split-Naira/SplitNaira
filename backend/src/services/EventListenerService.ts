@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { getStellarRpcServer, loadStellarConfig, executeWithRetry } from "./stellar.js";
 import { getDataSource } from "./database.js";
 import { TransactionRecord } from "../entities/Transaction.js";
@@ -28,9 +29,9 @@ export const NORMAL_POLL_INTERVAL_MS = 5_000;
 export const BACKOFF_POLL_INTERVAL_MS = 30_000;
 export const ERROR_THRESHOLD = 3;
 
-// Catch-up safety. If, on (re)start, the ledger we would resume from is more
-// than this many ledgers behind the chain tip, we skip ahead so a prolonged
-// outage cannot flood the RPC with thousands of catch-up requests.
+// Catch-up batching. When the listener is behind the chain tip we process the
+// missed range in bounded ledger windows so RPC load stays controlled. We
+// never skip ahead past unprocessed ledgers (Issue #1745).
 export const MAX_CATCHUP_LEDGERS = 10_000;
 const STARTUP_LOOKBACK_LEDGERS = 100;
 
@@ -41,13 +42,20 @@ export const EVENT_LISTENER_CURSOR_KEY = "event_listener_cursor";
 // operational lag monitoring across restarts.
 export const EVENT_LISTENER_LAST_PROCESSED_LEDGER_KEY =
   "event_listener_last_processed_ledger";
+// Distributed lease so only one replica polls a given stream (Issue #1746).
+export const EVENT_LISTENER_LEASE_KEY = "event_listener_lease";
+export const LEASE_TTL_MS = 30_000;
+const LEASE_RENEW_INTERVAL_MS = 10_000;
 
 export type ServiceStatus = "stopped" | "healthy" | "degraded";
 
 let pollInterval: NodeJS.Timeout | null = null;
+let leaseInterval: NodeJS.Timeout | null = null;
 let isPolling = false;
 let startLedger: number | null = null;
 let cursor: string | null = null;
+let ownerToken: string | null = null;
+let leaseExpiresAtMs = 0;
 
 // Resilience state.
 let consecutiveErrors = 0;
@@ -61,6 +69,8 @@ export interface EventListenerLedgerLag {
   latestLedger: number | null;
   lastProcessedLedger: number | null;
   lag: number | null;
+  oldestPendingLedger: number | null;
+  catchUpProgress: number | null;
   observedAt: string | null;
 }
 
@@ -74,10 +84,22 @@ export function getLedgerLag(): EventListenerLedgerLag {
     ? Math.max(0, latestObservedLedger - lastProcessedLedger)
     : null;
 
+  const oldestPendingLedger =
+    lastProcessedLedger !== null && latestObservedLedger !== null && latestObservedLedger > lastProcessedLedger
+      ? lastProcessedLedger + 1
+      : null;
+
+  const catchUpProgress =
+    latestObservedLedger !== null && lastProcessedLedger !== null && latestObservedLedger > 0
+      ? Math.min(1, lastProcessedLedger / latestObservedLedger)
+      : null;
+
   return {
     latestLedger: latestObservedLedger,
     lastProcessedLedger,
     lag,
+    oldestPendingLedger,
+    catchUpProgress,
     observedAt: lastLedgerObservationAt,
   };
 }
@@ -103,23 +125,141 @@ function schedulePolling(delayMs: number): void {
 }
 
 /**
- * Caps how far back polling may resume. If `desiredStartLedger` is more than
- * {@link MAX_CATCHUP_LEDGERS} behind `latestLedger`, returns a ledger that is
- * exactly `MAX_CATCHUP_LEDGERS` behind the tip and logs a warning. Otherwise
- * returns `desiredStartLedger` unchanged.
+ * Bounds how far a single catch-up query may read. Unlike a skip-ahead window,
+ * this never discards ledgers: `desiredStartLedger` is always honored so the
+ * full missed range is processed in successive bounded batches (Issue #1745).
  */
 export function capCatchUpWindow(
   latestLedger: number,
   desiredStartLedger: number
 ): number {
-  if (latestLedger - desiredStartLedger > MAX_CATCHUP_LEDGERS) {
-    const capped = latestLedger - MAX_CATCHUP_LEDGERS;
-    logger.warn(
-      `EventListenerService: requested start ledger ${desiredStartLedger} is more than ${MAX_CATCHUP_LEDGERS} ledgers behind tip ${latestLedger}; advancing to ${capped} to bound catch-up.`
-    );
-    return capped;
+  return Math.max(1, desiredStartLedger);
+}
+
+/** Returns the exclusive end of the current catch-up batch window. */
+export function catchUpBatchEnd(start: number, latestLedger: number): number {
+  return Math.min(latestLedger, start + MAX_CATCHUP_LEDGERS - 1);
+}
+
+interface LeasePayload {
+  owner: string;
+  expiresAtMs: number;
+}
+
+function parseLease(value: string | undefined): LeasePayload | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<LeasePayload>;
+    if (typeof parsed.owner !== "string" || typeof parsed.expiresAtMs !== "number") {
+      return null;
+    }
+    return { owner: parsed.owner, expiresAtMs: parsed.expiresAtMs };
+  } catch {
+    return null;
   }
-  return desiredStartLedger;
+}
+
+/** Database time in epoch milliseconds (avoids trusting local clocks). */
+async function dbNowMs(): Promise<number> {
+  const rows: Array<{ now: string | number | Date }> = await getDataSource().query(
+    "SELECT CURRENT_TIMESTAMP AS now"
+  );
+  const raw = rows[0]?.now;
+  const parsed = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+/**
+ * Acquires (or renews) the singleton event-listener lease using database time.
+ * Returns true when this process owns the lease after the attempt.
+ */
+export async function acquireLease(): Promise<boolean> {
+  const ds = getDataSource();
+  const stateRepo = ds.getRepository(ServiceState);
+  const nowMs = await dbNowMs();
+  const token = ownerToken ?? randomUUID();
+  ownerToken = token;
+
+  const existingRow = await stateRepo.findOneBy({ key: EVENT_LISTENER_LEASE_KEY });
+  const existing = parseLease(existingRow?.value);
+  const canTake =
+    !existing ||
+    existing.owner === token ||
+    existing.expiresAtMs <= nowMs;
+
+  if (!canTake) {
+    leaseExpiresAtMs = existing.expiresAtMs;
+    return false;
+  }
+
+  const payload: LeasePayload = {
+    owner: token,
+    expiresAtMs: nowMs + LEASE_TTL_MS,
+  };
+  await stateRepo.upsert(
+    { key: EVENT_LISTENER_LEASE_KEY, value: JSON.stringify(payload) },
+    { conflictPaths: ["key"] }
+  );
+  leaseExpiresAtMs = payload.expiresAtMs;
+  return true;
+}
+
+/**
+ * Renews the lease if this process still owns it. Returns false when the lease
+ * was lost (expired and taken over, or owned by another worker).
+ */
+export async function renewLease(): Promise<boolean> {
+  if (!ownerToken) return false;
+  const ds = getDataSource();
+  const stateRepo = ds.getRepository(ServiceState);
+  const nowMs = await dbNowMs();
+  const existingRow = await stateRepo.findOneBy({ key: EVENT_LISTENER_LEASE_KEY });
+  const existing = parseLease(existingRow?.value);
+
+  if (!existing || existing.owner !== ownerToken || existing.expiresAtMs <= nowMs) {
+    return false;
+  }
+
+  const payload: LeasePayload = {
+    owner: ownerToken,
+    expiresAtMs: nowMs + LEASE_TTL_MS,
+  };
+  await stateRepo.upsert(
+    { key: EVENT_LISTENER_LEASE_KEY, value: JSON.stringify(payload) },
+    { conflictPaths: ["key"] }
+  );
+  leaseExpiresAtMs = payload.expiresAtMs;
+  return true;
+}
+
+/** Releases the lease on graceful shutdown so another replica can take over. */
+export async function releaseLease(): Promise<void> {
+  if (!ownerToken) return;
+  const stateRepo = getDataSource().getRepository(ServiceState);
+  const existingRow = await stateRepo.findOneBy({ key: EVENT_LISTENER_LEASE_KEY });
+  const existing = parseLease(existingRow?.value);
+  if (existing?.owner === ownerToken) {
+    await stateRepo.delete({ key: EVENT_LISTENER_LEASE_KEY });
+  }
+  ownerToken = null;
+  leaseExpiresAtMs = 0;
+}
+
+/**
+ * Fencing guard: true only while this worker still holds an unexpired lease.
+ * Stale workers must not persist cursor advances after losing ownership.
+ */
+export function holdsLease(nowMs = Date.now()): boolean {
+  return ownerToken !== null && leaseExpiresAtMs > nowMs;
+}
+
+/** True when the durable lease row still names this worker. */
+async function leaseStillOwned(): Promise<boolean> {
+  if (!ownerToken) return false;
+  const stateRepo = getDataSource().getRepository(ServiceState);
+  const existingRow = await stateRepo.findOneBy({ key: EVENT_LISTENER_LEASE_KEY });
+  const existing = parseLease(existingRow?.value);
+  return existing?.owner === ownerToken && existing.expiresAtMs > (await dbNowMs());
 }
 
 export async function startEventListenerService() {
@@ -133,6 +273,29 @@ export async function startEventListenerService() {
   consecutiveErrors = 0;
 
   try {
+    const acquired = await acquireLease();
+    if (!acquired) {
+      logger.info(
+        "EventListenerService: another worker holds the event-listener lease; standing by for takeover."
+      );
+    } else {
+      leaseInterval = setInterval(() => {
+        void (async () => {
+          try {
+            const ok = await renewLease();
+            if (!ok) {
+              logger.warn(
+                "EventListenerService: lost the event-listener lease; stopping local polling."
+              );
+              stopEventListenerService();
+            }
+          } catch (err) {
+            logger.error("EventListenerService: lease renewal failed", { err });
+          }
+        })();
+      }, LEASE_RENEW_INTERVAL_MS);
+    }
+
     const server = getStellarRpcServer();
     const stateRepo = getDataSource().getRepository(ServiceState);
     const persistedCursor = await stateRepo.findOneBy({ key: EVENT_LISTENER_CURSOR_KEY });
@@ -160,8 +323,8 @@ export async function startEventListenerService() {
       })
     );
 
-    // Start polling from a small lookback to cover restart gaps, but never more
-    // than MAX_CATCHUP_LEDGERS behind the tip.
+    // Resume from a small lookback to cover restart gaps. Never skip the
+    // missed range: catch-up walks it in bounded batches (Issue #1745).
     const desiredStart = Math.max(1, latestLedger.sequence - STARTUP_LOOKBACK_LEDGERS);
     startLedger = capCatchUpWindow(latestLedger.sequence, desiredStart);
 
@@ -186,6 +349,13 @@ export function stopEventListenerService() {
     consecutiveErrors = 0;
     logger.info("EventListenerService background worker stopped cleanly.");
   }
+  if (leaseInterval) {
+    clearInterval(leaseInterval);
+    leaseInterval = null;
+  }
+  void releaseLease().catch((err) => {
+    logger.error("EventListenerService: failed to release lease on shutdown", { err });
+  });
 }
 
 /**
@@ -291,6 +461,19 @@ function recordPollSuccess(): void {
 export async function pollEvents() {
   if (isPolling) return;
 
+  // Only the lease owner advances the shared cursor (Issue #1746).
+  if (!holdsLease(Date.now())) {
+    const acquired = await acquireLease().catch(() => false);
+    if (!acquired) {
+      return;
+    }
+    if (!leaseInterval) {
+      leaseInterval = setInterval(() => {
+        void renewLease().catch(() => undefined);
+      }, LEASE_RENEW_INTERVAL_MS);
+    }
+  }
+
   isPolling = true;
 
   try {
@@ -306,6 +489,9 @@ export async function pollEvents() {
       },
     ];
 
+    // When starting from a ledger without a cursor, walk the missed range in
+    // bounded resumable batches (page limit + sequential startLedger advance)
+    // rather than skipping ahead (Issue #1745).
     const filterOptions: Parameters<typeof server.getEvents>[0] = cursor
       ? { filters, cursor, limit: 100 }
       : startLedger
@@ -407,7 +593,9 @@ export async function pollEvents() {
         );
       } catch (eventError) {
         // Fail the whole batch: skipping would advance the cursor past a
-        // payment that was never recorded.
+        // payment that was never recorded. Pruned/unavailable RPC history is
+        // also treated as a hard failure so operators escalate reconciliation
+        // instead of silently discarding financial events (Issue #1745).
         if (eventError instanceof RpcResponseValidationError) {
           throw eventError;
         }
@@ -424,6 +612,15 @@ export async function pollEvents() {
     }
 
     const nextCursor = response.cursor ?? cursor;
+
+    // Fence: refuse to persist a cursor advance after losing the lease so a
+    // stale worker cannot clobber a newer owner's progress (Issue #1746).
+    if (!(await leaseStillOwned())) {
+      logger.warn(
+        "EventListenerService: lease lost before commit; discarding in-memory batch without advancing the cursor."
+      );
+      return;
+    }
 
     // Persist the new records AND the advanced cursor in a single transaction,
     // so after a restart we never skip events relative to what was committed,
@@ -485,6 +682,14 @@ export async function pollEvents() {
     if (nextCursor) {
       cursor = nextCursor;
       startLedger = null;
+    } else if (startLedger !== null) {
+      // Walk the missed range in bounded batches instead of skipping it.
+      const batchEnd = catchUpBatchEnd(startLedger, latestObservedLedger ?? startLedger);
+      if (batchEnd >= (latestObservedLedger ?? batchEnd)) {
+        startLedger = null;
+      } else {
+        startLedger = batchEnd + 1;
+      }
     }
     if (batchLastProcessedLedger > (lastProcessedLedger ?? 0)) {
       lastProcessedLedger = batchLastProcessedLedger;
