@@ -603,6 +603,8 @@ export async function pollEvents() {
           event,
           error: eventError,
         });
+        // A database failure must not advance the cursor past this event (#1795).
+        throw eventError;
       }
     }
 
