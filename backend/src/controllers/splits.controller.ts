@@ -162,6 +162,50 @@ export class SplitsController {
   }
 
   /**
+   * Return the explicitly allowlisted share-page view of a locked project.
+   * Unlocked projects and missing projects deliberately share one 404 shape.
+   */
+  async getPublicSummary(
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ): Promise<Response | void> {
+    try {
+      const projectId = projectIdParamSchema.parse(req.params.projectId);
+      const project = await fetchProjectById(projectId);
+      if (!project || typeof project !== "object") {
+        throw new AppError(ErrorType.RPC, ErrorCode.NOT_FOUND, "Public project summary not found.");
+      }
+
+      const record = project as Record<string, unknown>;
+      if (record.locked !== true) {
+        throw new AppError(ErrorType.RPC, ErrorCode.NOT_FOUND, "Public project summary not found.");
+      }
+
+      const rawCollaborators = Array.isArray(record.collaborators) ? record.collaborators : [];
+      const summary = {
+        projectId: record.projectId ?? record.project_id ?? projectId,
+        title: record.title,
+        projectType: record.projectType ?? record.project_type,
+        locked: true as const,
+        collaborators: rawCollaborators.map((value) => {
+          const collaborator = value as Record<string, unknown>;
+          return {
+            alias: collaborator.alias,
+            basisPoints: collaborator.basisPoints ?? collaborator.basis_points,
+          };
+        }),
+      };
+
+      const publicSummary = publicProjectSummarySchema.parse(summary);
+      res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=30");
+      return res.status(200).json(publicSummary);
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  /**
    * Build an unsigned XDR transaction for locking a project.
    */
   async lockProject(

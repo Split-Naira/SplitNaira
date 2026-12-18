@@ -7,10 +7,18 @@ export interface WalletTokenPayload {
   walletAddress: string;
   /** Session version at issue time (#1446). Absent on tokens issued before it existed. */
   sv?: number;
+  /** True only when a signed-wallet challenge verified control of this address. */
+  walletVerified?: boolean;
 }
 
-export function signToken(walletAddress: string, sessionVersion = 0): string {
-  return jwt.sign({ walletAddress, sv: sessionVersion }, SECRET, { expiresIn: EXPIRES_IN });
+export function signToken(
+  walletAddress: string,
+  sessionVersion = 0,
+  walletVerified = false,
+): string {
+  return jwt.sign({ walletAddress, sv: sessionVersion, walletVerified }, SECRET, {
+    expiresIn: EXPIRES_IN,
+  });
 }
 
 export function verifyToken(token: string): WalletTokenPayload | null {

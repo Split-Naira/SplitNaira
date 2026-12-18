@@ -626,11 +626,14 @@ describe("SplitApp distribute flow", () => {
     await waitFor(() => {
       expect(mocks.mockBuildDistributeXdr).toHaveBeenCalledWith("project_1", "GOWNER123");
     });
-    expect(mocks.mockRecordPayoutAttempt).toHaveBeenCalledWith({
-      txHash: "DIST_TX_HASH",
-      projectId: "project_1",
-      sourceAccount: "GOWNER123",
-    });
+    expect(mocks.mockRecordPayoutAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        txHash: "DIST_TX_HASH",
+        projectId: "project_1",
+        sourceAccount: "GOWNER123",
+        envelopeXdr: expect.any(String),
+      }),
+    );
   });
 
   it("disables distribute button when wallet not connected", async () => {

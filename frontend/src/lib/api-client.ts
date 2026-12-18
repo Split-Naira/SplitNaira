@@ -10,6 +10,7 @@ import type {
 import { getEnv } from "./env";
 import { withRetry } from "./retry";
 import { isIdempotentRequest } from "./retry-policy";
+import { clearSession, getSession } from "./auth-session";
 
 // ── API Error classification ──────────────────────────────────────────────────
 
@@ -107,7 +108,45 @@ export interface IdempotencyStats {
 export interface PayoutAttemptMetadata {
   txHash: string;
   projectId: string;
-  sourceAccount: string;
+  /** Optional; the backend binds the attempt to the signed-in wallet. */
+  sourceAccount?: string;
+  /** Signed envelope (base64 XDR) so the backend can verify it in flight. */
+  envelopeXdr?: string;
+}
+
+// ── Account settings (#1719) ─────────────────────────────────────────────────
+
+/** `GET/PATCH /users/me` response. */
+export interface AccountProfile {
+  id: string;
+  walletAddress: string;
+  email: string | null;
+  alias: string | null;
+  role: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationPreference {
+  category: string;
+  enabled: boolean;
+}
+
+/** `GET/PUT /notifications/preferences` response. */
+export interface NotificationPreferences {
+  categories: string[];
+  mandatoryCategories: string[];
+  optionalCategories: string[];
+  preferences: NotificationPreference[];
+}
+
+export interface WalletChallenge {
+  challengeId: string;
+  walletAddress: string;
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
 }
 
 export interface PayoutRecoveryStatus {
@@ -320,7 +359,7 @@ export class ApiClient {
   private async requestJson<T>(
     path: string,
     fallbackMessage: string,
-    init?: RequestInit & { timeout?: number; idempotent?: boolean },
+    init?: RequestInit & { timeout?: number; idempotent?: boolean; auth?: boolean },
   ): Promise<T> {
     // Only known-idempotent requests are retried; a lost response to a
     // mutation must not be replayed behind the user's back.
@@ -329,7 +368,14 @@ export class ApiClient {
       return await withRetry(
         async () => {
           const timeout = init?.timeout ?? this.defaultTimeout;
-          const { timeout: _timeout, idempotent: _idempotent, ...fetchInit } = init ?? {};
+          const { timeout: _timeout, idempotent: _idempotent, auth, ...fetchInit } = init ?? {};
+          if (auth) {
+            // Authenticated routes send the wallet session's bearer token.
+            const session = getSession();
+            const headers = new Headers(fetchInit.headers);
+            if (session) headers.set("Authorization", `Bearer ${session.token}`);
+            fetchInit.headers = Object.fromEntries(headers.entries());
+          }
           const controller = new AbortController();
           let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
@@ -350,6 +396,9 @@ export class ApiClient {
 
             const body = (await response.json().catch(() => null)) as unknown;
             if (!response.ok) {
+              // An expired or revoked token is useless; drop it so the UI asks
+              // the wallet to sign in again instead of retrying with it.
+              if (auth && response.status === 401) clearSession();
               throw this.toApiError(response.status, body, fallbackMessage);
             }
             return body as T;
@@ -434,6 +483,7 @@ export class ApiClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         idempotent: true,
+        auth: true,
       },
     );
   }
@@ -442,6 +492,84 @@ export class ApiClient {
     return this.requestJson<PayoutRecoveryStatus>(
       `/transactions/recovery/attempts/${encodeURIComponent(txHash)}`,
       "Failed to check payout recovery status",
+      { auth: true },
+    );
+  }
+
+  // ── Wallet sign-in and account settings (#1719) ────────────────────────────
+
+  async requestWalletChallenge(walletAddress: string): Promise<WalletChallenge> {
+    return this.requestJson<WalletChallenge>("/auth/wallet/challenge", "Failed to start wallet sign-in", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ walletAddress }),
+    });
+  }
+
+  async verifyWalletChallenge(input: {
+    walletAddress: string;
+    challengeId: string;
+    signature: string;
+  }): Promise<AccountProfile & { token: string }> {
+    return this.requestJson<AccountProfile & { token: string }>(
+      "/auth/wallet/verify",
+      "Failed to verify wallet sign-in",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async getAccountProfile(): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to load account settings", {
+      auth: true,
+    });
+  }
+
+  async updateAccountProfile(update: { alias: string }): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to save account settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+      auth: true,
+    });
+  }
+
+  async requestEmailChange(newEmail: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/email-change/request",
+      "Failed to request email change",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ newEmail }),
+        auth: true,
+      },
+    );
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to load notification preferences",
+      { auth: true },
+    );
+  }
+
+  async updateNotificationPreferences(
+    preferences: NotificationPreference[],
+  ): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to save notification preferences",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferences }),
+        auth: true,
+      },
     );
   }
 
@@ -840,6 +968,118 @@ export class ApiClient {
       clearTimeout(timeoutId);
     }
   }
+
+  // ── Ownership transfer ──────────────────────────────────────────────────────
+
+  /**
+   * Transfers project ownership (`POST /collaboration/projects/:id/transfer-ownership`).
+   * The backend authorizes against `X-Stellar-Address` and its own owner
+   * record, so the caller's view of who owns the project is never trusted.
+   * Not retried: a lost response must not replay an irreversible action.
+   */
+  async transferProjectOwnership(
+    projectId: string,
+    newOwner: string,
+    requesterAddress: string,
+  ): Promise<OwnershipTransferResponse> {
+    return this.requestJson<OwnershipTransferResponse>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/transfer-ownership`,
+      "Failed to transfer project ownership",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stellar-Address": requesterAddress,
+        },
+        body: JSON.stringify({ newOwner }),
+      },
+    );
+  }
+
+  // ── Account email flows ─────────────────────────────────────────────────────
+
+  /** Always resolves the same way for known and unknown emails (202). */
+  async requestPasswordReset(email: string, resetUrlBase?: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/password-reset/request",
+      "Failed to request a password reset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(resetUrlBase ? { email, resetUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmPasswordReset(token: string, newPassword: string): Promise<PasswordResetConfirmResponse> {
+    return this.requestJson<PasswordResetConfirmResponse>(
+      "/auth/password-reset/confirm",
+      "Failed to reset password",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, newPassword }),
+      },
+    );
+  }
+
+  /** Same response whether or not the email is registered; 429 while cooling down. */
+  async resendEmailVerification(
+    email: string,
+    verifyUrlBase?: string,
+  ): Promise<{ success: boolean; retryAfterSeconds?: number }> {
+    return this.requestJson<{ success: boolean; retryAfterSeconds?: number }>(
+      "/auth/email-verification/resend",
+      "Failed to send verification email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(verifyUrlBase ? { email, verifyUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmEmailVerification(token: string): Promise<{ success: boolean; email?: string }> {
+    return this.requestJson<{ success: boolean; email?: string }>(
+      "/auth/email-verification/confirm",
+      "Failed to verify email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+    );
+  }
+}
+
+export interface OwnershipTransferRecord {
+  id: string;
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  transferredAt: string;
+}
+
+export interface OwnershipAuditEntry {
+  action: "ownership.transferred";
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  at: string;
+}
+
+export interface OwnershipTransferResponse {
+  transfer: OwnershipTransferRecord;
+  isNewOwner: boolean;
+  audit: OwnershipAuditEntry[];
+}
+
+export interface PasswordResetConfirmResponse {
+  success: boolean;
+  email?: string;
+  sessionsRevoked?: boolean;
 }
 
 /**

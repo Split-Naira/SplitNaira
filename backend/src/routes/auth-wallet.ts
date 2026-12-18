@@ -142,7 +142,7 @@ export function createAuthWalletRouter(store: WalletChallengeStore = walletChall
         isActive: user.isActive,
         createdAt: user.createdAt.toISOString(),
         updatedAt: user.updatedAt.toISOString(),
-        token: signToken(user.walletAddress, user.sessionVersion ?? 0),
+        token: signToken(user.walletAddress, user.sessionVersion ?? 0, true),
         requestId: res.locals.requestId,
       });
     } catch (error) {

@@ -45,6 +45,11 @@ import {
   payoutAttemptSchema,
   payoutRecoveryStatusSchema,
 } from "./schemas/transactions.schemas.js";
+import { publicProjectSummarySchema } from "./schemas/public-project.schemas.js";
+import {
+  creatorAnalyticsQuerySchema,
+  creatorAnalyticsResponseSchema,
+} from "./schemas/creator-analytics.schemas.js";
 import { SUBMISSION_EXPIRY_MS } from "./services/transaction-recovery.js";
 
 const registry = new OpenAPIRegistry();
@@ -364,6 +369,26 @@ registry.registerPath({
       },
     },
     ...standardErrorResponses({ badRequest: true, notFound: true, badGateway: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/splits/{projectId}/public-summary",
+  summary: "Get a privacy-safe public project summary",
+  description:
+    "Returns an allowlisted share-page summary only for locked projects. " +
+    "Collaborator aliases and allocation basis points are included; wallet addresses, balances, payout history, and private metadata are omitted.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+  },
+  responses: {
+    200: {
+      description: "Allowlisted public project summary",
+      content: { "application/json": { schema: publicProjectSummarySchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
   },
 });
 
@@ -1462,13 +1487,26 @@ registry.registerPath({
   path: "/transactions/recovery/attempts",
   summary: "Register a submitted payout for recovery",
   description:
-    "Stores the transaction hash and caller-reported payout context after Soroban accepts a distribution. " +
-    "The response is always the persisted attempt with `status: \"pending\"` on first registration: " +
+    "Requires a bearer token. The attempt is bound to the authenticated wallet: a client-supplied " +
+    "`sourceAccount` is optional and, when sent, must equal that wallet. The wallet must be the " +
+    "project owner or a collaborator according to on-chain project state; otherwise (including for an " +
+    "unknown project) the response is 403 `payout_project_forbidden`.\n\n" +
+    "Before anything is persisted the metadata is verified against the transaction itself. The envelope " +
+    "comes from `envelopeXdr` (the signed envelope the client submitted) when present, otherwise from " +
+    "Soroban RPC. It must hash to `txHash` under the configured network passphrase, its source must be " +
+    "the authenticated wallet, and it must contain exactly one invocation of a supported payout function " +
+    "(`distribute`, or `claim` paying the same wallet) on the configured contract with `projectId` as " +
+    "the project argument. Stable error codes: `payout_envelope_malformed` (400), " +
+    "`payout_source_mismatch` (403), `payout_transaction_not_found` (404, retry or send `envelopeXdr`), " +
+    "`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, " +
+    "`payout_project_mismatch` and `payout_transaction_failed` (422).\n\n" +
+    "The response is the persisted attempt with `status: \"pending\"` on first registration: " +
     "acceptance by the network does **not** mean the payout succeeded, so the outcome must be resolved " +
-    "by polling `GET /transactions/recovery/attempts/{txHash}`. Registration is idempotent for the " +
-    "same hash and metadata; re-registering the same hash with different metadata returns 409 " +
-    "`payout_attempt_conflict`.",
+    "by polling `GET /transactions/recovery/attempts/{txHash}` (a scheduled reconciliation worker also " +
+    "advances pending attempts). Registration is idempotent for the same hash and metadata; " +
+    "re-registering the same hash with different metadata returns 409 `payout_attempt_conflict`.",
   tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
   request: {
     body: {
       required: true,
@@ -1482,12 +1520,30 @@ registry.registerPath({
         "outcome is not known yet; poll the GET endpoint instead of submitting the payout again.",
       content: { "application/json": { schema: payoutRecoveryStatusSchema } },
     },
+    403: {
+      description:
+        "`payout_project_forbidden` when the wallet is not on the project (or it does not exist); " +
+        "`payout_source_mismatch` when the transaction or `sourceAccount` belongs to another wallet.",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
+    404: {
+      description:
+        "`payout_transaction_not_found`: no `envelopeXdr` was sent and Soroban RPC does not know the hash yet.",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
     409: {
       description:
         "Transaction hash is already associated with different metadata (`payout_attempt_conflict`). " +
         "The original attempt is untouched; register a retry only under its own new hash.",
     },
-    ...standardErrorResponses({ badRequest: true, serverError: true }),
+    422: {
+      description:
+        "The transaction does not match the metadata or is not a supported payout " +
+        "(`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, " +
+        "`payout_project_mismatch`, `payout_transaction_failed`).",
+      content: { "application/json": { schema: ApiErrorSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, serverError: true }),
   },
 });
 
@@ -1497,6 +1553,9 @@ registry.registerPath({
   summary: "Reconcile a submitted payout",
   description:
     "Checks the stored transaction hash against Soroban RPC and updates its persisted recovery status.\n\n" +
+    "Requires a bearer token. Only the wallet the attempt is bound to may read it or trigger " +
+    "reconciliation; for any other wallet the response is the same 404 as for an unknown hash, and no " +
+    "RPC work is done.\n\n" +
     "Unknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction may still be in flight, " +
     "so the attempt stays `pending` and this endpoint must be polled. `NOT_FOUND` is never treated as " +
     "a failure on its own. If the hash is still unknown " +
@@ -1509,6 +1568,7 @@ registry.registerPath({
     "immutable and replaying one fails on-chain. `completed` is final even if a later observation " +
     "is stale.",
   tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
   request: {
     params: z.object({ txHash: z.string().regex(/^[a-fA-F0-9]{64}$/) }),
   },
@@ -1520,7 +1580,27 @@ registry.registerPath({
         "`transaction_expired` is final and is the only state where a retry may be safe.",
       content: { "application/json": { schema: payoutRecoveryStatusSchema } },
     },
-    ...standardErrorResponses({ badRequest: true, notFound: true, serverError: true }),
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true, serverError: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/transactions/creator-analytics",
+  summary: "Get verified creator payout analytics",
+  description:
+    "Requires a JWT minted after signed wallet challenge verification. Project ownership is derived from on-chain state. " +
+    "Aggregates are bounded to 366 days, 366 buckets, and 500 owned projects, use exact PostgreSQL NUMERIC sums, and remain separated by token and payout status. " +
+    "Pending and failed totals are reported separately; time buckets include completed payouts only.",
+  tags: ["Transactions"],
+  security: [{ bearerAuth: [] }],
+  request: { query: creatorAnalyticsQuerySchema },
+  responses: {
+    200: {
+      description: "Token-aware creator payout aggregates",
+      content: { "application/json": { schema: creatorAnalyticsResponseSchema } },
+    },
+    ...standardErrorResponses({ badRequest: true, unauthorized: true, notFound: true, rateLimited: true, badGateway: true, serverError: true }),
   },
 });
 
@@ -2230,7 +2310,7 @@ registry.registerComponent("securitySchemes", "bearerAuth", {
   type: "http",
   scheme: "bearer",
   bearerFormat: "JWT",
-  description: "JWT obtained from POST /users/login",
+  description: "JWT obtained from a verified signed-wallet challenge; creator analytics reject address-only legacy tokens.",
 });
 
 registry.registerComponent("securitySchemes", "adminApiKey", {

@@ -332,10 +332,10 @@ const CASES: Case[] = [
   },
   {
     family: "transactions",
-    name: "invalid payout attempt metadata",
+    name: "payout attempt registration without a bearer token",
     send: (id) => request(app).post("/transactions/recovery/attempts").set(rid(id)).send({ txHash: "x" }),
-    status: 400,
-    code: "VALIDATION_ERROR",
+    status: 401,
+    code: "UNAUTHORIZED",
   },
 
   // ── /notifications ───────────────────────────────────────────────────────

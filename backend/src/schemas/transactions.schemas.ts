@@ -28,7 +28,13 @@ export const transactionRecipientQuerySchema = z.object(transactionPageFields);
 export const payoutAttemptSchema = z.object({
   txHash: z.string().regex(/^[0-9a-fA-F]{64}$/),
   projectId: z.string().min(1).max(32).regex(/^[a-zA-Z0-9_]+$/),
-  sourceAccount: stellarAddressSchema.refine((value) => value.startsWith("G")),
+  // Optional and never trusted on its own (#1732): the attempt is always bound
+  // to the authenticated wallet. When sent, it must match that wallet.
+  sourceAccount: stellarAddressSchema.refine((value) => value.startsWith("G")).optional(),
+  // Signed transaction envelope (base64 XDR). Lets the API verify the payout
+  // while the transaction is still in flight (#1733); without it, the
+  // transaction is fetched from Soroban RPC and must already be on-chain.
+  envelopeXdr: z.string().min(1).max(20_000).regex(/^[A-Za-z0-9+/=]+$/).optional(),
 });
 
 export const payoutRecoveryStatusSchema = z.object({

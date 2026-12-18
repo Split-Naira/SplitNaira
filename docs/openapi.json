@@ -831,7 +831,7 @@
       },
       "bearerAuth": {
         "bearerFormat": "JWT",
-        "description": "JWT obtained from POST /users/login",
+        "description": "JWT obtained from a verified signed-wallet challenge; creator analytics reject address-only legacy tokens.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -5537,12 +5537,18 @@
     },
     "/transactions/recovery/attempts": {
       "post": {
-        "description": "Stores the transaction hash and caller-reported payout context after Soroban accepts a distribution. The response is always the persisted attempt with `status: \"pending\"` on first registration: acceptance by the network does **not** mean the payout succeeded, so the outcome must be resolved by polling `GET /transactions/recovery/attempts/{txHash}`. Registration is idempotent for the same hash and metadata; re-registering the same hash with different metadata returns 409 `payout_attempt_conflict`.",
+        "description": "Requires a bearer token. The attempt is bound to the authenticated wallet: a client-supplied `sourceAccount` is optional and, when sent, must equal that wallet. The wallet must be the project owner or a collaborator according to on-chain project state; otherwise (including for an unknown project) the response is 403 `payout_project_forbidden`.\n\nBefore anything is persisted the metadata is verified against the transaction itself. The envelope comes from `envelopeXdr` (the signed envelope the client submitted) when present, otherwise from Soroban RPC. It must hash to `txHash` under the configured network passphrase, its source must be the authenticated wallet, and it must contain exactly one invocation of a supported payout function (`distribute`, or `claim` paying the same wallet) on the configured contract with `projectId` as the project argument. Stable error codes: `payout_envelope_malformed` (400), `payout_source_mismatch` (403), `payout_transaction_not_found` (404, retry or send `envelopeXdr`), `payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, `payout_project_mismatch` and `payout_transaction_failed` (422).\n\nThe response is the persisted attempt with `status: \"pending\"` on first registration: acceptance by the network does **not** mean the payout succeeded, so the outcome must be resolved by polling `GET /transactions/recovery/attempts/{txHash}` (a scheduled reconciliation worker also advances pending attempts). Registration is idempotent for the same hash and metadata; re-registering the same hash with different metadata returns 409 `payout_attempt_conflict`.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "envelopeXdr": {
+                    "maxLength": 20000,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9+/=]+$",
+                    "type": "string"
+                  },
                   "projectId": {
                     "maxLength": 32,
                     "minLength": 1,
@@ -5560,8 +5566,7 @@
                 },
                 "required": [
                   "txHash",
-                  "projectId",
-                  "sourceAccount"
+                  "projectId"
                 ],
                 "type": "object"
               }
@@ -5647,8 +5652,53 @@
             },
             "description": "Validation error"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`payout_project_forbidden` when the wallet is not on the project (or it does not exist); `payout_source_mismatch` when the transaction or `sourceAccount` belongs to another wallet."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "`payout_transaction_not_found`: no `envelopeXdr` was sent and Soroban RPC does not know the hash yet."
+          },
           "409": {
             "description": "Transaction hash is already associated with different metadata (`payout_attempt_conflict`). The original attempt is untouched; register a retry only under its own new hash."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The transaction does not match the metadata or is not a supported payout (`payout_network_mismatch`, `payout_contract_mismatch`, `payout_unsupported_operation`, `payout_project_mismatch`, `payout_transaction_failed`)."
           },
           "500": {
             "content": {
@@ -5666,6 +5716,11 @@
             "description": "Internal server error"
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "summary": "Register a submitted payout for recovery",
         "tags": [
           "Transactions"
@@ -5674,7 +5729,7 @@
     },
     "/transactions/recovery/attempts/{txHash}": {
       "get": {
-        "description": "Checks the stored transaction hash against Soroban RPC and updates its persisted recovery status.\n\nUnknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction may still be in flight, so the attempt stays `pending` and this endpoint must be polled. `NOT_FOUND` is never treated as a failure on its own. If the hash is still unknown 6 minutes after `submittedAt`, the attempt becomes `failed` with `failureCode: \"transaction_expired\"`; a transaction that can no longer be included may be safely retried under a new hash.\n\nSafe retries: never resubmit while `status` is `pending` — the original transaction may still land, and resubmitting can pay collaborators twice. Only `failed` is final and eligible for a retry. A retry must be a newly built, newly signed transaction with its own hash; hashes are immutable and replaying one fails on-chain. `completed` is final even if a later observation is stale.",
+        "description": "Checks the stored transaction hash against Soroban RPC and updates its persisted recovery status.\n\nRequires a bearer token. Only the wallet the attempt is bound to may read it or trigger reconciliation; for any other wallet the response is the same 404 as for an unknown hash, and no RPC work is done.\n\nUnknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction may still be in flight, so the attempt stays `pending` and this endpoint must be polled. `NOT_FOUND` is never treated as a failure on its own. If the hash is still unknown 6 minutes after `submittedAt`, the attempt becomes `failed` with `failureCode: \"transaction_expired\"`; a transaction that can no longer be included may be safely retried under a new hash.\n\nSafe retries: never resubmit while `status` is `pending` — the original transaction may still land, and resubmitting can pay collaborators twice. Only `failed` is final and eligible for a retry. A retry must be a newly built, newly signed transaction with its own hash; hashes are immutable and replaying one fails on-chain. `completed` is final even if a later observation is stale.",
         "parameters": [
           {
             "in": "path",
@@ -5764,6 +5819,21 @@
             },
             "description": "Validation error"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -5795,6 +5865,11 @@
             "description": "Internal server error"
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "summary": "Reconcile a submitted payout",
         "tags": [
           "Transactions"

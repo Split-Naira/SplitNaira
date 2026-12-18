@@ -154,6 +154,7 @@ describe("POST /auth/wallet/verify", () => {
     const decoded = verifyToken(response.body.token);
     expect(decoded?.walletAddress).toBe(keypair.publicKey());
     expect(decoded?.sv).toBe(3);
+    expect(decoded?.walletVerified).toBe(true);
   });
 
   it("rejects a replayed challenge after the first successful verification", async () => {

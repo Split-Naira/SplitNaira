@@ -11,6 +11,9 @@ export {
   type IdempotencyStats,
   type PayoutAttemptMetadata,
   type PayoutRecoveryStatus,
+  type AccountProfile,
+  type NotificationPreference,
+  type NotificationPreferences,
   type WithdrawUnallocatedPayload,
   type WithdrawUnallocatedResponse,
   type ListProjectsParams,
@@ -29,13 +32,19 @@ export {
 
 import {
   ApiClient,
+  type AccountProfile,
+  type NotificationPreference,
+  type NotificationPreferences,
   type IdempotencyStats,
   type ListProjectsParams,
   type PayoutAttemptMetadata,
   type PayoutRecoveryStatus,
   type SystemStatusResponse,
+  type OwnershipTransferResponse,
+  type PasswordResetConfirmResponse,
 } from "./api-client";
 import type { SplitProject, Collaborator } from "./stellar";
+import { setSession } from "./auth-session";
 
 const client = new ApiClient();
 
@@ -45,6 +54,49 @@ export async function recordPayoutAttempt(payload: PayoutAttemptMetadata): Promi
 
 export async function getPayoutRecoveryStatus(txHash: string): Promise<PayoutRecoveryStatus> {
   return client.getPayoutRecoveryStatus(txHash);
+}
+
+// ── Wallet sign-in and account settings (#1719) ──────────────────────────────
+
+/**
+ * Signs in the connected wallet: fetches a one-time challenge, has the wallet
+ * sign it, exchanges the signature for a bearer token, and stores the session.
+ */
+export async function signInWithWallet(
+  walletAddress: string,
+  signMessage: (message: string, address: string) => Promise<string>,
+): Promise<AccountProfile> {
+  const challenge = await client.requestWalletChallenge(walletAddress);
+  const signature = await signMessage(challenge.challenge, walletAddress);
+  const { token, ...profile } = await client.verifyWalletChallenge({
+    walletAddress,
+    challengeId: challenge.challengeId,
+    signature,
+  });
+  setSession({ walletAddress: profile.walletAddress, token });
+  return profile;
+}
+
+export async function getAccountProfile(): Promise<AccountProfile> {
+  return client.getAccountProfile();
+}
+
+export async function updateAccountProfile(update: { alias: string }): Promise<AccountProfile> {
+  return client.updateAccountProfile(update);
+}
+
+export async function requestEmailChange(newEmail: string): Promise<{ success: boolean }> {
+  return client.requestEmailChange(newEmail);
+}
+
+export async function getNotificationPreferences(): Promise<NotificationPreferences> {
+  return client.getNotificationPreferences();
+}
+
+export async function updateNotificationPreferences(
+  preferences: NotificationPreference[],
+): Promise<NotificationPreferences> {
+  return client.updateNotificationPreferences(preferences);
 }
 
 export async function buildCreateSplitXdr(payload: {
@@ -191,4 +243,34 @@ export async function getSystemStatus(): Promise<SystemStatusResponse> {
 
 export async function getIdempotencyStats(): Promise<IdempotencyStats> {
   return client.getIdempotencyStats();
+}
+
+export async function transferProjectOwnership(
+  projectId: string,
+  newOwner: string,
+  requesterAddress: string,
+): Promise<OwnershipTransferResponse> {
+  return client.transferProjectOwnership(projectId, newOwner, requesterAddress);
+}
+
+export async function requestPasswordReset(email: string, resetUrlBase?: string): Promise<{ success: boolean }> {
+  return client.requestPasswordReset(email, resetUrlBase);
+}
+
+export async function confirmPasswordReset(
+  token: string,
+  newPassword: string,
+): Promise<PasswordResetConfirmResponse> {
+  return client.confirmPasswordReset(token, newPassword);
+}
+
+export async function resendEmailVerification(
+  email: string,
+  verifyUrlBase?: string,
+): Promise<{ success: boolean; retryAfterSeconds?: number }> {
+  return client.resendEmailVerification(email, verifyUrlBase);
+}
+
+export async function confirmEmailVerification(token: string): Promise<{ success: boolean; email?: string }> {
+  return client.confirmEmailVerification(token);
 }
