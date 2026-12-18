@@ -37,6 +37,15 @@ Related docs:
 | EMAIL_CHANGE_TOKEN_TTL                | Backend/Auth        | dev, staging, prod (optional) | Public     | Lifetime of email change confirmation links (#1448). Defaults to `24h`                                                                                                  |
 | EMAIL_CHANGE_URL_BASE                 | Backend/Auth        | dev, staging, prod (optional) | Public     | Page the email change confirmation link opens. Defaults to `https://app.splitnaira.com/confirm-email-change`                                                            |
 | EMAIL_VERIFICATION_URL_BASE           | Backend/Auth        | staging, prod (optional)      | Public     | Frontend page the verification link points to. Defaults to `https://app.splitnaira.com/verify-email`                                                                    |
+| PAYOUT_RECONCILER_ENABLED | Backend/Payments | staging, prod (optional) | Public | Scheduled payout reconciliation worker (#1734). Defaults to `true`; set `false` to disable on an instance. See `payout-reconciliation-worker.md` |
+| PAYOUT_RECONCILER_INTERVAL_MS | Backend/Payments | staging, prod (optional) | Public | Delay between reconciliation ticks. Defaults to `30000` |
+| PAYOUT_RECONCILER_BATCH_SIZE | Backend/Payments | staging, prod (optional) | Public | Max pending attempts leased per tick. Defaults to `25` |
+| PAYOUT_RECONCILER_CONCURRENCY | Backend/Payments | staging, prod (optional) | Public | Max RPC checks in flight per worker. Defaults to `4` |
+| PAYOUT_RECONCILER_LEASE_MS | Backend/Payments | staging, prod (optional) | Public | How long a leased attempt is held before another worker may take it. Defaults to `120000` |
+| PAYOUT_RECONCILER_RPC_BUDGET_PER_TICK | Backend/Payments | staging, prod (optional) | Public | Max Soroban RPC calls per network per tick. Defaults to `50` |
+| PAYOUT_RECONCILER_RECHECK_INTERVAL_MS | Backend/Payments | staging, prod (optional) | Public | Delay before re-checking an attempt that is still pending. Defaults to `30000` |
+| PAYOUT_RECONCILER_BACKOFF_BASE_MS | Backend/Payments | staging, prod (optional) | Public | First retry delay after an RPC failure; doubles per failure. Defaults to `30000` |
+| PAYOUT_RECONCILER_BACKOFF_MAX_MS | Backend/Payments | staging, prod (optional) | Public | Backoff ceiling for attempts and networks. Defaults to `900000` |
 
 ## Secret vs Public Config
 

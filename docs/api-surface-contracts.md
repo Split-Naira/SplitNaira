@@ -128,6 +128,11 @@ The response shape is documented in `docs/openapi.yaml`; the codec lives in
 
 ## Unknown payout outcomes
 
+Both recovery routes require `Authorization: Bearer <token>`. Registration is
+bound to the token's wallet and verified against the transaction itself
+(send `envelopeXdr` while the transaction is in flight); see the OpenAPI
+description for the stable `payout_*` error codes.
+
 `POST /transactions/recovery/attempts` only records that a hash was submitted,
 so its response is `status: "pending"` — not proof the payout landed. Clients
 must poll `GET /transactions/recovery/attempts/{txHash}`:

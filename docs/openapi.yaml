@@ -3126,16 +3126,39 @@ paths:
   /transactions/recovery/attempts:
     post:
       summary: Register a submitted payout for recovery
-      description: 'Stores the transaction hash and caller-reported payout context
-        after Soroban accepts a distribution. The response is always the
-        persisted attempt with `status: "pending"` on first registration:
-        acceptance by the network does **not** mean the payout succeeded, so the
-        outcome must be resolved by polling `GET
-        /transactions/recovery/attempts/{txHash}`. Registration is idempotent
-        for the same hash and metadata; re-registering the same hash with
-        different metadata returns 409 `payout_attempt_conflict`.'
+      description: >-
+        Requires a bearer token. The attempt is bound to the authenticated
+        wallet: a client-supplied `sourceAccount` is optional and, when sent,
+        must equal that wallet. The wallet must be the project owner or a
+        collaborator according to on-chain project state; otherwise (including
+        for an unknown project) the response is 403 `payout_project_forbidden`.
+
+
+        Before anything is persisted the metadata is verified against the
+        transaction itself. The envelope comes from `envelopeXdr` (the signed
+        envelope the client submitted) when present, otherwise from Soroban RPC.
+        It must hash to `txHash` under the configured network passphrase, its
+        source must be the authenticated wallet, and it must contain exactly one
+        invocation of a supported payout function (`distribute`, or `claim`
+        paying the same wallet) on the configured contract with `projectId` as
+        the project argument. Stable error codes: `payout_envelope_malformed`
+        (400), `payout_source_mismatch` (403), `payout_transaction_not_found`
+        (404, retry or send `envelopeXdr`), `payout_network_mismatch`,
+        `payout_contract_mismatch`, `payout_unsupported_operation`,
+        `payout_project_mismatch` and `payout_transaction_failed` (422).
+
+
+        The response is the persisted attempt with `status: "pending"` on first
+        registration: acceptance by the network does **not** mean the payout
+        succeeded, so the outcome must be resolved by polling `GET
+        /transactions/recovery/attempts/{txHash}` (a scheduled reconciliation
+        worker also advances pending attempts). Registration is idempotent for
+        the same hash and metadata; re-registering the same hash with different
+        metadata returns 409 `payout_attempt_conflict`.
       tags:
         - Transactions
+      security:
+        - bearerAuth: []
       requestBody:
         required: true
         content:
@@ -3154,10 +3177,14 @@ paths:
                 sourceAccount:
                   type: string
                   minLength: 1
+                envelopeXdr:
+                  type: string
+                  minLength: 1
+                  maxLength: 20000
+                  pattern: ^[A-Za-z0-9+/=]+$
               required:
                 - txHash
                 - projectId
-                - sourceAccount
       responses:
         "200":
           description: Persisted payout attempt. `status` is `pending` on first
@@ -3228,10 +3255,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "403":
+          description: "`payout_project_forbidden` when the wallet is not on the project
+            (or it does not exist); `payout_source_mismatch` when the
+            transaction or `sourceAccount` belongs to another wallet."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: "`payout_transaction_not_found`: no `envelopeXdr` was sent and
+            Soroban RPC does not know the hash yet."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "409":
           description: Transaction hash is already associated with different metadata
             (`payout_attempt_conflict`). The original attempt is untouched;
             register a retry only under its own new hash.
+        "422":
+          description: The transaction does not match the metadata or is not a supported
+            payout (`payout_network_mismatch`, `payout_contract_mismatch`,
+            `payout_unsupported_operation`, `payout_project_mismatch`,
+            `payout_transaction_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "500":
           description: Internal server error
           content:
@@ -3248,6 +3309,11 @@ paths:
       description: >-
         Checks the stored transaction hash against Soroban RPC and updates its
         persisted recovery status.
+
+
+        Requires a bearer token. Only the wallet the attempt is bound to may
+        read it or trigger reconciliation; for any other wallet the response is
+        the same 404 as for an unknown hash, and no RPC work is done.
 
 
         Unknown outcomes: when Soroban RPC reports `NOT_FOUND`, the transaction
@@ -3267,6 +3333,8 @@ paths:
         a later observation is stale.
       tags:
         - Transactions
+      security:
+        - bearerAuth: []
       parameters:
         - schema:
             type: string
@@ -3346,6 +3414,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
         "404":
           description: Resource not found
           content:

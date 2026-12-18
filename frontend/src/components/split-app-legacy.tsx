@@ -938,6 +938,8 @@ export function SplitApp({
               txHash: hash,
               projectId: fetchedProject.projectId,
               sourceAccount,
+              // Lets the backend verify the payout while it is in flight (#1733).
+              envelopeXdr: signedTxXdr,
             });
           } catch (error) {
             console.error("Failed to persist payout recovery metadata:", error);

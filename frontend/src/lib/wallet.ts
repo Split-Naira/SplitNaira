@@ -72,3 +72,15 @@ export async function signWithWallet(xdr: string, networkPassphrase: string): Pr
   }
   return signedTxXdr;
 }
+
+/**
+ * Signs an arbitrary UTF-8 message (used for the wallet sign-in challenge).
+ * Returns the base64 signature the wallet produced.
+ */
+export async function signMessageWithWallet(message: string, address: string): Promise<string> {
+  const { signedMessage } = await StellarWalletsKit.signMessage(message, { address });
+  if (!signedMessage) {
+    throw new Error("Wallet did not return a signed message.");
+  }
+  return signedMessage;
+}

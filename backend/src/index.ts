@@ -42,7 +42,13 @@ import {
 import { auditAdminMutationsMiddleware } from "./middleware/audit-log.js";
 import { validateEnv, printEnvDiagnostics } from "./config/env.js";
 import { resolveCorsOrigins } from "./config/cors.js";
-import { initDatabase, closeDatabase } from "./services/database.js";
+import { initDatabase, closeDatabase, getDataSource } from "./services/database.js";
+import {
+  PayoutReconciliationWorker,
+  createPostgresLeaseStore,
+  loadPayoutReconcilerConfig,
+} from "./services/payout-reconciliation-worker.js";
+import { executeWithRetry, getStellarRpcServer, loadStellarConfig } from "./services/stellar.js";
 import {
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
   DEFAULT_SHUTDOWN_FORCE_TIMEOUT_MS,
@@ -241,6 +247,24 @@ if (process.env.NODE_ENV !== "test") {
       validateEnv();
       await initDatabase();
       await startEventListenerService();
+
+      // Unattended payout-attempt reconciliation (#1734). Safe to run on every
+      // instance: rows are leased, so workers never check the same attempt.
+      const reconcilerConfig = loadPayoutReconcilerConfig();
+      const payoutReconciler = new PayoutReconciliationWorker(
+        {
+          dataSource: getDataSource(),
+          store: createPostgresLeaseStore(getDataSource()),
+          getTransaction: (txHash) =>
+            executeWithRetry(() => getStellarRpcServer().getTransaction(txHash), {
+              operation: "reconcilePayoutAttempt",
+            }),
+          networkPassphrase: loadStellarConfig().networkPassphrase,
+          logger,
+        },
+        reconcilerConfig,
+      );
+      payoutReconciler.start();
       markStartupComplete();
 
       const port = Number(process.env.PORT ?? 3001);
@@ -262,7 +286,11 @@ if (process.env.NODE_ENV !== "test") {
               // here immediately, well before DB/SSE/server teardown finishes.
               markShuttingDown,
               closeSseConnections: () => { closeAllSseConnections(); },
-              stopEventListener: () => { stopEventListenerService(); },
+              stopEventListener: () => {
+                stopEventListenerService();
+                // In-flight checks finish inside drainTransactions below.
+                void payoutReconciler.stop();
+              },
               closeServer: () => new Promise<void>((resolve, reject) => {
                 server.close((err?: Error) => {
                   if (err) { reject(err); return; }

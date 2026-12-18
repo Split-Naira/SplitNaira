@@ -22,7 +22,13 @@ import { authJwtMiddleware } from "../middleware/auth-jwt.js";
 import { sendErrorResponse } from "../middleware/error.js";
 import { logger } from "../services/logger.js";
 import { getEnv } from "../config/env.js";
-import { getStellarRpcServer, executeWithRetry } from "../services/stellar.js";
+import { getStellarRpcServer, executeWithRetry, loadStellarConfig } from "../services/stellar.js";
+import { fetchProjectById } from "../services/splits.service.js";
+import { canAccessProject, type ProjectAccessTarget } from "../services/auth.js";
+import {
+  PayoutVerificationError,
+  resolvePayoutVerification,
+} from "../services/payout-verification.js";
 import { getDataSource } from "../services/database.js";
 import { TransactionAttempt } from "../entities/TransactionAttempt.js";
 import {
@@ -68,8 +74,58 @@ function formatPayoutAttempt(attempt: TransactionAttempt) {
   };
 }
 
+/** Same body for "no such attempt" and "not your attempt" (#1732). */
+function sendPayoutAttemptNotFound(res: Response) {
+  return sendErrorResponse(res, 404, "not_found", "Payout attempt not found.");
+}
+
+/**
+ * Same body whether the project does not exist or the wallet is not on it, so
+ * the response never reveals which projects exist (#1732).
+ */
+function sendPayoutProjectForbidden(res: Response) {
+  return sendErrorResponse(
+    res,
+    403,
+    "payout_project_forbidden",
+    "You are not authorized to record payouts for this project.",
+  );
+}
+
+/**
+ * Resolves the on-chain owner and collaborators of a project. The contract is
+ * the authoritative source; a request field is never used for authorization.
+ */
+async function resolvePayoutProjectAccess(projectId: string): Promise<ProjectAccessTarget | null> {
+  const project = (await fetchProjectById(projectId)) as Record<string, unknown> | null;
+  if (!project || typeof project !== "object") return null;
+  const collaborators = Array.isArray(project.collaborators) ? project.collaborators : [];
+  return {
+    owner: String(project.owner ?? ""),
+    collaborators: collaborators
+      .map((entry) =>
+        entry && typeof entry === "object"
+          ? String((entry as Record<string, unknown>).address ?? "")
+          : String(entry ?? ""),
+      )
+      .filter((address) => address.length > 0),
+  };
+}
+
+/**
+ * @openapi
+ * POST /transactions/recovery/attempts
+ * summary: Register a submitted payout for recovery
+ * description: >
+ *   Requires a bearer token (#1732). The attempt is bound to the authenticated
+ *   wallet, which must be the project owner or a collaborator on-chain. The
+ *   transaction is verified against its envelope (from `envelopeXdr` or Soroban
+ *   RPC) before anything is persisted (#1733).
+ * tags: [Transactions]
+ */
 transactionsRouter.post(
   "/recovery/attempts",
+  authJwtMiddleware,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = payoutAttemptSchema.safeParse(req.body);
@@ -83,20 +139,60 @@ transactionsRouter.post(
         );
       }
 
-      const networkPassphrase = getEnv().SOROBAN_NETWORK_PASSPHRASE;
-      const attempt = await registerPayoutAttempt(
-        getDataSource(),
+      const walletAddress = req.user!.walletAddress;
+      // A client-supplied source account is never proof of anything; it can
+      // only confirm the token's wallet.
+      if (parsed.data.sourceAccount !== undefined && parsed.data.sourceAccount !== walletAddress) {
+        return sendErrorResponse(
+          res,
+          403,
+          "payout_source_mismatch",
+          "Source account does not match the authenticated wallet.",
+        );
+      }
+
+      // Authorize before doing any transaction work for the caller.
+      const target = await resolvePayoutProjectAccess(parsed.data.projectId);
+      if (!target || !canAccessProject(walletAddress, target)) {
+        logger.warn("Payout recovery registration denied", {
+          projectId: parsed.data.projectId,
+          requestId: res.locals.requestId,
+        });
+        return sendPayoutProjectForbidden(res);
+      }
+
+      const config = loadStellarConfig();
+      const verified = await resolvePayoutVerification(
         {
           txHash: parsed.data.txHash.toLowerCase(),
           projectId: parsed.data.projectId,
-          sourceAccount: parsed.data.sourceAccount,
-          networkPassphrase,
+          walletAddress,
+          networkPassphrase: config.networkPassphrase,
+          contractId: config.contractId,
+          ...(parsed.data.envelopeXdr !== undefined ? { envelopeXdr: parsed.data.envelopeXdr } : {}),
+        },
+        (txHash) =>
+          executeWithRetry(() => getStellarRpcServer().getTransaction(txHash), {
+            operation: "verifyPayoutTransaction",
+          }),
+      );
+
+      const attempt = await registerPayoutAttempt(
+        getDataSource(),
+        {
+          txHash: verified.txHash,
+          projectId: verified.projectId,
+          sourceAccount: verified.sourceAccount,
+          networkPassphrase: verified.networkPassphrase,
         },
         undefined,
-        payoutAuditContext(req, res),
+        { ...payoutAuditContext(req, res), actor: walletAddress },
       );
       return res.status(200).json(formatPayoutAttempt(attempt));
     } catch (error) {
+      if (error instanceof PayoutVerificationError) {
+        return sendErrorResponse(res, error.status, error.code, error.message);
+      }
       if (error instanceof PayoutAttemptConflictError) {
         return sendErrorResponse(res, 409, "payout_attempt_conflict", error.message);
       }
@@ -105,8 +201,19 @@ transactionsRouter.post(
   },
 );
 
+/**
+ * @openapi
+ * GET /transactions/recovery/attempts/{txHash}
+ * summary: Reconcile a submitted payout
+ * description: >
+ *   Requires a bearer token (#1732). Only the wallet the attempt is bound to
+ *   can read it or trigger reconciliation; any other caller gets the same 404
+ *   as for an unknown hash.
+ * tags: [Transactions]
+ */
 transactionsRouter.get(
   "/recovery/attempts/:txHash",
+  authJwtMiddleware,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const txHashParam = req.params.txHash;
@@ -119,11 +226,13 @@ transactionsRouter.get(
         );
       }
 
+      const walletAddress = req.user!.walletAddress;
       const dataSource = getDataSource();
       const repository = dataSource.getRepository(TransactionAttempt);
       const attempt = await repository.findOneBy({ txHash: txHash.toLowerCase() });
-      if (!attempt) {
-        throw new AppError(ErrorType.RPC, ErrorCode.NOT_FOUND, "Payout attempt not found.");
+      // No RPC work is triggered for an attempt the caller does not own.
+      if (!attempt || attempt.sourceAccount !== walletAddress) {
+        return sendPayoutAttemptNotFound(res);
       }
 
       const observation = await executeWithRetry(
@@ -147,7 +256,7 @@ transactionsRouter.get(
             : {}),
         },
         undefined,
-        payoutAuditContext(req, res),
+        { ...payoutAuditContext(req, res), actor: walletAddress },
       );
       return res.status(200).json(formatPayoutAttempt(reconciled));
     } catch (error) {
