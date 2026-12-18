@@ -7,6 +7,8 @@ import {
 } from "typeorm";
 
 @Entity("project_edit_history")
+// The migration creates this index with created_at and id descending (#1798).
+@Index("IDX_project_edit_history_project_created_id", ["projectId", "createdAt", "id"])
 export class ProjectEditHistory {
   @PrimaryGeneratedColumn("uuid")
   id!: string;
