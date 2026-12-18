@@ -1,5 +1,6 @@
 import rateLimit from "express-rate-limit";
 import type { Request, Response } from "express";
+import { randomUUID } from "node:crypto";
 
 /**
  * Issue #1462: per-route rate limit policies.
@@ -21,6 +22,11 @@ import type { Request, Response } from "express";
  *   4. `read`    — general reads
  *   5. `write`   — mutations
  *   6. `sse`     — event-stream connection rate
+ *
+ * Issue #1742: production deployments run multiple backend replicas. The
+ * default process-local store would multiply every limit by replica count, so
+ * a shared store is used when configured. In-memory remains for tests/single
+ * process. Sensitive routes fail closed when the shared store is unavailable.
  */
 
 export type RateLimitPolicyName =
@@ -31,6 +37,8 @@ export type RateLimitPolicyName =
   | "auth"
   | "analytics"
   | "sse";
+
+export type RateLimitStoreKind = "memory" | "database";
 
 export interface RateLimitPolicy {
   name: RateLimitPolicyName;
@@ -45,6 +53,11 @@ export interface RateLimitPolicy {
     windowMs: string;
     limit: string;
   };
+  /**
+   * When true, a shared-store outage rejects the request instead of falling
+   * back to the process-local counter (fail closed).
+   */
+  failClosed: boolean;
 }
 
 /**
@@ -63,6 +76,16 @@ const DEFAULT_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_AUTH_WINDOW_MS = 5 * 60 * 1000;
 
 /**
+ * Shared-store key namespace. Kept in one place so operators can monitor and
+ * flush rate-limit keys without hunting through route code.
+ */
+export const RATE_LIMIT_KEY_NAMESPACE =
+  process.env.RATE_LIMIT_KEY_NAMESPACE ?? "ratelimit";
+
+export const RATE_LIMIT_STORE_KIND: RateLimitStoreKind =
+  process.env.RATE_LIMIT_STORE === "database" ? "database" : "memory";
+
+/**
  * Resolved policy table. Values reflect the environment at import time;
  * callers that need to reflect over the effective configuration should use
  * `listRateLimitPolicies()` rather than re-reading `process.env`.
@@ -74,6 +97,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_GLOBAL_MAX", 500),
     env: { windowMs: "RATE_LIMIT_WINDOW_MS", limit: "RATE_LIMIT_GLOBAL_MAX" },
+    failClosed: false,
   },
   read: {
     name: "read",
@@ -81,6 +105,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_MAX", 100),
     env: { windowMs: "RATE_LIMIT_WINDOW_MS", limit: "RATE_LIMIT_MAX" },
+    failClosed: false,
   },
   write: {
     name: "write",
@@ -88,6 +113,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_WRITE_MAX", 30),
     env: { windowMs: "RATE_LIMIT_WINDOW_MS", limit: "RATE_LIMIT_WRITE_MAX" },
+    failClosed: true,
   },
   admin: {
     name: "admin",
@@ -95,6 +121,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_ADMIN_MAX", 20),
     env: { windowMs: "RATE_LIMIT_WINDOW_MS", limit: "RATE_LIMIT_ADMIN_MAX" },
+    failClosed: true,
   },
   auth: {
     name: "auth",
@@ -102,13 +129,18 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_AUTH_WINDOW_MS", DEFAULT_AUTH_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_AUTH_MAX", 10),
     env: { windowMs: "RATE_LIMIT_AUTH_WINDOW_MS", limit: "RATE_LIMIT_AUTH_MAX" },
+    failClosed: true,
   },
   analytics: {
     name: "analytics",
     description: "Authenticated creator analytics aggregation queries.",
     windowMs: readPositiveInt("RATE_LIMIT_ANALYTICS_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_ANALYTICS_MAX", 20),
-    env: { windowMs: "RATE_LIMIT_ANALYTICS_WINDOW_MS", limit: "RATE_LIMIT_ANALYTICS_MAX" },
+    env: {
+      windowMs: "RATE_LIMIT_ANALYTICS_WINDOW_MS",
+      limit: "RATE_LIMIT_ANALYTICS_MAX",
+    },
+    failClosed: false,
   },
   sse: {
     name: "sse",
@@ -116,6 +148,7 @@ export const RATE_LIMIT_POLICIES: Record<RateLimitPolicyName, RateLimitPolicy> =
     windowMs: readPositiveInt("RATE_LIMIT_WINDOW_MS", DEFAULT_WINDOW_MS),
     limit: readPositiveInt("RATE_LIMIT_SSE_MAX", 20),
     env: { windowMs: "RATE_LIMIT_WINDOW_MS", limit: "RATE_LIMIT_SSE_MAX" },
+    failClosed: true,
   },
 };
 
@@ -141,6 +174,218 @@ function rateLimitHandler(_req: Request, res: Response) {
 
 type RateLimitOptions = Parameters<typeof rateLimit>[0];
 
+/** Minimal store contract used by express-rate-limit. */
+export interface SharedRateLimitStore {
+  init(options: {
+    windowMs: number;
+    prefix?: string;
+  }): void;
+  increment(key: string): Promise<{ totalHits: number; resetTime: Date | undefined }>;
+  decrement(key: string): Promise<void>;
+  resetKey(key: string): Promise<void>;
+  localKeys?: boolean;
+  shutdown?: () => Promise<void>;
+}
+
+/**
+ * Process-local store. Used for tests and single-instance deployments.
+ * Keys are namespaced and expire with the policy window.
+ */
+export class MemoryRateLimitStore implements SharedRateLimitStore {
+  private windowMs = 0;
+  private prefix = RATE_LIMIT_KEY_NAMESPACE;
+  private buckets = new Map<string, { hits: number; resetTimeMs: number }>();
+
+  init(options: { windowMs: number; prefix?: string }): void {
+    this.windowMs = options.windowMs;
+    if (options.prefix) this.prefix = options.prefix;
+  }
+
+  private bucket(key: string) {
+    const scoped = `${this.prefix}:${key}`;
+    const now = Date.now();
+    const existing = this.buckets.get(scoped);
+    if (!existing || existing.resetTimeMs <= now) {
+      const fresh = { hits: 0, resetTimeMs: now + this.windowMs };
+      this.buckets.set(scoped, fresh);
+      return fresh;
+    }
+    return existing;
+  }
+
+  async increment(key: string) {
+    const bucket = this.bucket(key);
+    bucket.hits += 1;
+    return {
+      totalHits: bucket.hits,
+      resetTime: new Date(bucket.resetTimeMs),
+    };
+  }
+
+  async decrement(key: string): Promise<void> {
+    const bucket = this.bucket(key);
+    bucket.hits = Math.max(0, bucket.hits - 1);
+  }
+
+  async resetKey(key: string): Promise<void> {
+    this.buckets.delete(`${this.prefix}:${key}`);
+  }
+
+  get localKeys(): boolean {
+    return true;
+  }
+}
+
+interface RateLimitCountRow {
+  hits: number;
+  reset_at: string | Date;
+}
+
+/**
+ * Database-backed shared store so horizontally scaled replicas enforce one
+ * budget per client identity (Issue #1742). Counters live in the existing
+ * key/value service-state table so no extra runtime dependency is required.
+ */
+export class DatabaseRateLimitStore implements SharedRateLimitStore {
+  private windowMs = 0;
+  private prefix = RATE_LIMIT_KEY_NAMESPACE;
+
+  init(options: { windowMs: number; prefix?: string }): void {
+    this.windowMs = options.windowMs;
+    if (options.prefix) this.prefix = options.prefix;
+  }
+
+  private scopedKey(key: string): string {
+    return `${this.prefix}:${key}`;
+  }
+
+  private async ensureTable(): Promise<void> {
+    // Lazy DDL so importing this module never touches the database.
+    const { getDataSource } = await import("./database.js");
+    await getDataSource().query(`
+      CREATE TABLE IF NOT EXISTS rate_limit_counters (
+        key TEXT PRIMARY KEY,
+        hits INTEGER NOT NULL DEFAULT 0,
+        reset_at TIMESTAMPTZ NOT NULL
+      )
+    `);
+  }
+
+  async increment(key: string) {
+    await this.ensureTable();
+    const { getDataSource } = await import("./database.js");
+    const scoped = this.scopedKey(key);
+    const rows = await getDataSource().query(
+      `
+      INSERT INTO rate_limit_counters AS c (key, hits, reset_at)
+      VALUES ($1, 1, now() + ($2 || ' milliseconds')::interval)
+      ON CONFLICT (key) DO UPDATE SET
+        hits = CASE
+          WHEN c.reset_at <= now() THEN 1
+          ELSE c.hits + 1
+        END,
+        reset_at = CASE
+          WHEN c.reset_at <= now() THEN now() + ($2 || ' milliseconds')::interval
+          ELSE c.reset_at
+        END
+      RETURNING hits, reset_at
+      `,
+      [scoped, String(this.windowMs)]
+    ) as RateLimitCountRow[];
+    const row = rows[0];
+    return {
+      totalHits: Number(row?.hits ?? 1),
+      resetTime: row?.reset_at ? new Date(row.reset_at) : undefined,
+    };
+  }
+
+  async decrement(key: string): Promise<void> {
+    await this.ensureTable();
+    const { getDataSource } = await import("./database.js");
+    await getDataSource().query(
+      `UPDATE rate_limit_counters SET hits = GREATEST(hits - 1, 0) WHERE key = $1`,
+      [this.scopedKey(key)]
+    );
+  }
+
+  async resetKey(key: string): Promise<void> {
+    await this.ensureTable();
+    const { getDataSource } = await import("./database.js");
+    await getDataSource().query(`DELETE FROM rate_limit_counters WHERE key = $1`, [
+      this.scopedKey(key),
+    ]);
+  }
+
+  get localKeys(): boolean {
+    return false;
+  }
+}
+
+/** Singleton shared store selected by `RATE_LIMIT_STORE`. */
+export function createRateLimitStore(
+  kind: RateLimitStoreKind = RATE_LIMIT_STORE_KIND
+): SharedRateLimitStore {
+  return kind === "database" ? new DatabaseRateLimitStore() : new MemoryRateLimitStore();
+}
+
+const sharedStore = createRateLimitStore();
+
+/**
+ * express-rate-limit store adapter. On shared-store failure the behavior
+ * depends on the policy: sensitive routes fail closed (429), others fall back
+ * to a conservative process-local counter so a store blip cannot disable
+ * limits entirely.
+ */
+class FailClosedAwareStore {
+  private memoryFallback = new MemoryRateLimitStore();
+  private policy: RateLimitPolicy;
+  private windowMs = 0;
+  private prefix = RATE_LIMIT_KEY_NAMESPACE;
+
+  constructor(policy: RateLimitPolicy) {
+    this.policy = policy;
+  }
+
+  init(options: { windowMs: number; prefix?: string }): void {
+    this.windowMs = options.windowMs;
+    if (options.prefix) this.prefix = options.prefix;
+    sharedStore.init({ windowMs: this.windowMs, prefix: this.prefix });
+    this.memoryFallback.init({ windowMs: this.windowMs, prefix: this.prefix });
+  }
+
+  async increment(key: string) {
+    try {
+      return await sharedStore.increment(key);
+    } catch (err) {
+      if (this.policy.failClosed) {
+        // Conservative denial: treat the request as over-limit so sensitive
+        // routes cannot be multiplied across replicas during a store outage.
+        return {
+          totalHits: this.policy.limit + 1,
+          resetTime: new Date(Date.now() + this.windowMs),
+        };
+      }
+      return this.memoryFallback.increment(key);
+    }
+  }
+
+  async decrement(key: string): Promise<void> {
+    try {
+      await sharedStore.decrement(key);
+    } catch {
+      await this.memoryFallback.decrement(key).catch(() => undefined);
+    }
+  }
+
+  async resetKey(key: string): Promise<void> {
+    try {
+      await sharedStore.resetKey(key);
+    } catch {
+      await this.memoryFallback.resetKey(key).catch(() => undefined);
+    }
+  }
+}
+
 function createLimiter(
   policy: RateLimitPolicy,
   overrides: Partial<RateLimitOptions> = {},
@@ -151,6 +396,9 @@ function createLimiter(
     standardHeaders: true,
     legacyHeaders: false,
     handler: rateLimitHandler,
+    // Preserve per-policy windows and client identity; callers may override
+    // `keyGenerator` for trusted-proxy setups.
+    store: new FailClosedAwareStore(policy) as never,
     ...overrides,
   });
 }
