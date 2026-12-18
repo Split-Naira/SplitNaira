@@ -895,6 +895,23 @@ export function SplitApp({
     }
   };
 
+  // Authoritative re-read after a server-side change such as an ownership
+  // transfer. Unlike onFetchProject it targets the project on screen, not the
+  // search box, and rejects so the caller can report a failed refresh.
+  const onRefreshProject = async (projectId: string) => {
+    setProjectFetchError(null);
+    try {
+      const project = await getSplit(projectId);
+      setFetchedProject(project);
+      setIsProjectStale(false);
+      await fetchHistory(projectId);
+    } catch (error) {
+      setProjectFetchError("Failed to refresh project.");
+      setIsProjectStale(true);
+      throw error;
+    }
+  };
+
   const onDistribute = () => submissionGuard.run("distribute", runDistribute);
 
   const runDistribute = async () => {
@@ -1569,6 +1586,7 @@ export function SplitApp({
             adminStatus={adminStatus}
             receipt={receipt}
             getExplorerUrl={getExplorerUrl}
+            onRefreshProject={onRefreshProject}
           />
         ) : (
           <ProjectsList

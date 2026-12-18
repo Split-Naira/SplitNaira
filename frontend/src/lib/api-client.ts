@@ -651,6 +651,118 @@ export class ApiClient {
       clearTimeout(timeoutId);
     }
   }
+
+  // ── Ownership transfer ──────────────────────────────────────────────────────
+
+  /**
+   * Transfers project ownership (`POST /collaboration/projects/:id/transfer-ownership`).
+   * The backend authorizes against `X-Stellar-Address` and its own owner
+   * record, so the caller's view of who owns the project is never trusted.
+   * Not retried: a lost response must not replay an irreversible action.
+   */
+  async transferProjectOwnership(
+    projectId: string,
+    newOwner: string,
+    requesterAddress: string,
+  ): Promise<OwnershipTransferResponse> {
+    return this.requestJson<OwnershipTransferResponse>(
+      `/collaboration/projects/${encodeURIComponent(projectId)}/transfer-ownership`,
+      "Failed to transfer project ownership",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Stellar-Address": requesterAddress,
+        },
+        body: JSON.stringify({ newOwner }),
+      },
+    );
+  }
+
+  // ── Account email flows ─────────────────────────────────────────────────────
+
+  /** Always resolves the same way for known and unknown emails (202). */
+  async requestPasswordReset(email: string, resetUrlBase?: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/password-reset/request",
+      "Failed to request a password reset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(resetUrlBase ? { email, resetUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmPasswordReset(token: string, newPassword: string): Promise<PasswordResetConfirmResponse> {
+    return this.requestJson<PasswordResetConfirmResponse>(
+      "/auth/password-reset/confirm",
+      "Failed to reset password",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token, newPassword }),
+      },
+    );
+  }
+
+  /** Same response whether or not the email is registered; 429 while cooling down. */
+  async resendEmailVerification(
+    email: string,
+    verifyUrlBase?: string,
+  ): Promise<{ success: boolean; retryAfterSeconds?: number }> {
+    return this.requestJson<{ success: boolean; retryAfterSeconds?: number }>(
+      "/auth/email-verification/resend",
+      "Failed to send verification email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(verifyUrlBase ? { email, verifyUrlBase } : { email }),
+      },
+    );
+  }
+
+  async confirmEmailVerification(token: string): Promise<{ success: boolean; email?: string }> {
+    return this.requestJson<{ success: boolean; email?: string }>(
+      "/auth/email-verification/confirm",
+      "Failed to verify email",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      },
+    );
+  }
+}
+
+export interface OwnershipTransferRecord {
+  id: string;
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  transferredAt: string;
+}
+
+export interface OwnershipAuditEntry {
+  action: "ownership.transferred";
+  projectId: string;
+  fromOwner: string;
+  toOwner: string;
+  authorizedBy: string;
+  at: string;
+}
+
+export interface OwnershipTransferResponse {
+  transfer: OwnershipTransferRecord;
+  isNewOwner: boolean;
+  audit: OwnershipAuditEntry[];
+}
+
+export interface PasswordResetConfirmResponse {
+  success: boolean;
+  email?: string;
+  sessionsRevoked?: boolean;
 }
 
 /**

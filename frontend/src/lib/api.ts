@@ -16,6 +16,10 @@ export {
   type ListProjectsParams,
   type SystemStatus,
   type SystemStatusResponse,
+  type OwnershipTransferRecord,
+  type OwnershipAuditEntry,
+  type OwnershipTransferResponse,
+  type PasswordResetConfirmResponse,
 } from "./api-client";
 
 import {
@@ -25,6 +29,8 @@ import {
   type PayoutAttemptMetadata,
   type PayoutRecoveryStatus,
   type SystemStatusResponse,
+  type OwnershipTransferResponse,
+  type PasswordResetConfirmResponse,
 } from "./api-client";
 import type { SplitProject, Collaborator } from "./stellar";
 
@@ -182,4 +188,34 @@ export async function getSystemStatus(): Promise<SystemStatusResponse> {
 
 export async function getIdempotencyStats(): Promise<IdempotencyStats> {
   return client.getIdempotencyStats();
+}
+
+export async function transferProjectOwnership(
+  projectId: string,
+  newOwner: string,
+  requesterAddress: string,
+): Promise<OwnershipTransferResponse> {
+  return client.transferProjectOwnership(projectId, newOwner, requesterAddress);
+}
+
+export async function requestPasswordReset(email: string, resetUrlBase?: string): Promise<{ success: boolean }> {
+  return client.requestPasswordReset(email, resetUrlBase);
+}
+
+export async function confirmPasswordReset(
+  token: string,
+  newPassword: string,
+): Promise<PasswordResetConfirmResponse> {
+  return client.confirmPasswordReset(token, newPassword);
+}
+
+export async function resendEmailVerification(
+  email: string,
+  verifyUrlBase?: string,
+): Promise<{ success: boolean; retryAfterSeconds?: number }> {
+  return client.resendEmailVerification(email, verifyUrlBase);
+}
+
+export async function confirmEmailVerification(token: string): Promise<{ success: boolean; email?: string }> {
+  return client.confirmEmailVerification(token);
 }

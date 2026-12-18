@@ -10,6 +10,7 @@ import { Input } from "../Input";
 import { ListSkeleton, ProjectDetailSkeleton } from "../Skeleton";
 import { TransactionReceiptView, type TransactionReceipt } from "../TransactionReceiptView";
 import { ExplorerLink } from "../ExplorerLink";
+import { TransferOwnershipPanel } from "./TransferOwnershipPanel";
 
 interface CollaboratorInput {
   id: string;
@@ -50,6 +51,11 @@ interface ManageSplitViewProps {
   // Null for an unsupported network (#1114); the history row falls back to an
   // explicit message instead of rendering an anchor without an href.
   getExplorerUrl: (hash: string, network: string | null) => string | null;
+  /**
+   * Re-reads a project from the server and rejects on failure. Enables the
+   * owner-only ownership transfer flow, which refreshes through it afterwards.
+   */
+  onRefreshProject?: (projectId: string) => Promise<void>;
 }
 
 export function ManageSplitView({
@@ -81,6 +87,7 @@ export function ManageSplitView({
   adminStatus,
   receipt,
   getExplorerUrl,
+  onRefreshProject,
 }: ManageSplitViewProps) {
   return (
     <div className="space-y-10">
@@ -386,6 +393,18 @@ export function ManageSplitView({
               )}
             </div>
           </div>
+
+          {onRefreshProject && wallet.connected && (
+            <TransferOwnershipPanel
+              key={fetchedProject.projectId}
+              projectId={fetchedProject.projectId}
+              currentOwner={fetchedProject.owner}
+              requesterAddress={wallet.address ?? null}
+              canTransfer={isProjectOwner}
+              disabled={sorobanSplitFlowBusy}
+              onTransferred={() => onRefreshProject(fetchedProject.projectId)}
+            />
+          )}
         </div>
       )}
     </div>
