@@ -10,6 +10,7 @@ import type {
 import { getEnv } from "./env";
 import { withRetry } from "./retry";
 import { isIdempotentRequest } from "./retry-policy";
+import { clearSession, getSession } from "./auth-session";
 
 // ── API Error classification ──────────────────────────────────────────────────
 
@@ -105,7 +106,45 @@ export interface IdempotencyStats {
 export interface PayoutAttemptMetadata {
   txHash: string;
   projectId: string;
-  sourceAccount: string;
+  /** Optional; the backend binds the attempt to the signed-in wallet. */
+  sourceAccount?: string;
+  /** Signed envelope (base64 XDR) so the backend can verify it in flight. */
+  envelopeXdr?: string;
+}
+
+// ── Account settings (#1719) ─────────────────────────────────────────────────
+
+/** `GET/PATCH /users/me` response. */
+export interface AccountProfile {
+  id: string;
+  walletAddress: string;
+  email: string | null;
+  alias: string | null;
+  role: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NotificationPreference {
+  category: string;
+  enabled: boolean;
+}
+
+/** `GET/PUT /notifications/preferences` response. */
+export interface NotificationPreferences {
+  categories: string[];
+  mandatoryCategories: string[];
+  optionalCategories: string[];
+  preferences: NotificationPreference[];
+}
+
+export interface WalletChallenge {
+  challengeId: string;
+  walletAddress: string;
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
 }
 
 export interface PayoutRecoveryStatus {
@@ -236,7 +275,7 @@ export class ApiClient {
   private async requestJson<T>(
     path: string,
     fallbackMessage: string,
-    init?: RequestInit & { timeout?: number; idempotent?: boolean },
+    init?: RequestInit & { timeout?: number; idempotent?: boolean; auth?: boolean },
   ): Promise<T> {
     // Only known-idempotent requests are retried; a lost response to a
     // mutation must not be replayed behind the user's back.
@@ -245,7 +284,14 @@ export class ApiClient {
       return await withRetry(
         async () => {
           const timeout = init?.timeout ?? this.defaultTimeout;
-          const { timeout: _timeout, idempotent: _idempotent, ...fetchInit } = init ?? {};
+          const { timeout: _timeout, idempotent: _idempotent, auth, ...fetchInit } = init ?? {};
+          if (auth) {
+            // Authenticated routes send the wallet session's bearer token.
+            const session = getSession();
+            const headers = new Headers(fetchInit.headers);
+            if (session) headers.set("Authorization", `Bearer ${session.token}`);
+            fetchInit.headers = Object.fromEntries(headers.entries());
+          }
           const controller = new AbortController();
           let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
@@ -266,6 +312,9 @@ export class ApiClient {
 
             const body = (await response.json().catch(() => null)) as unknown;
             if (!response.ok) {
+              // An expired or revoked token is useless; drop it so the UI asks
+              // the wallet to sign in again instead of retrying with it.
+              if (auth && response.status === 401) clearSession();
               throw this.toApiError(response.status, body, fallbackMessage);
             }
             return body as T;
@@ -350,6 +399,7 @@ export class ApiClient {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         idempotent: true,
+        auth: true,
       },
     );
   }
@@ -358,6 +408,84 @@ export class ApiClient {
     return this.requestJson<PayoutRecoveryStatus>(
       `/transactions/recovery/attempts/${encodeURIComponent(txHash)}`,
       "Failed to check payout recovery status",
+      { auth: true },
+    );
+  }
+
+  // ── Wallet sign-in and account settings (#1719) ────────────────────────────
+
+  async requestWalletChallenge(walletAddress: string): Promise<WalletChallenge> {
+    return this.requestJson<WalletChallenge>("/auth/wallet/challenge", "Failed to start wallet sign-in", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ walletAddress }),
+    });
+  }
+
+  async verifyWalletChallenge(input: {
+    walletAddress: string;
+    challengeId: string;
+    signature: string;
+  }): Promise<AccountProfile & { token: string }> {
+    return this.requestJson<AccountProfile & { token: string }>(
+      "/auth/wallet/verify",
+      "Failed to verify wallet sign-in",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  async getAccountProfile(): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to load account settings", {
+      auth: true,
+    });
+  }
+
+  async updateAccountProfile(update: { alias: string }): Promise<AccountProfile> {
+    return this.requestJson<AccountProfile>("/users/me", "Failed to save account settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+      auth: true,
+    });
+  }
+
+  async requestEmailChange(newEmail: string): Promise<{ success: boolean }> {
+    return this.requestJson<{ success: boolean }>(
+      "/auth/email-change/request",
+      "Failed to request email change",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ newEmail }),
+        auth: true,
+      },
+    );
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to load notification preferences",
+      { auth: true },
+    );
+  }
+
+  async updateNotificationPreferences(
+    preferences: NotificationPreference[],
+  ): Promise<NotificationPreferences> {
+    return this.requestJson<NotificationPreferences>(
+      "/notifications/preferences",
+      "Failed to save notification preferences",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferences }),
+        auth: true,
+      },
     );
   }
 

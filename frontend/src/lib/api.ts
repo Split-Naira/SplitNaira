@@ -11,6 +11,9 @@ export {
   type IdempotencyStats,
   type PayoutAttemptMetadata,
   type PayoutRecoveryStatus,
+  type AccountProfile,
+  type NotificationPreference,
+  type NotificationPreferences,
   type WithdrawUnallocatedPayload,
   type WithdrawUnallocatedResponse,
   type ListProjectsParams,
@@ -20,6 +23,9 @@ export {
 
 import {
   ApiClient,
+  type AccountProfile,
+  type NotificationPreference,
+  type NotificationPreferences,
   type IdempotencyStats,
   type ListProjectsParams,
   type PayoutAttemptMetadata,
@@ -27,6 +33,7 @@ import {
   type SystemStatusResponse,
 } from "./api-client";
 import type { SplitProject, Collaborator } from "./stellar";
+import { setSession } from "./auth-session";
 
 const client = new ApiClient();
 
@@ -36,6 +43,49 @@ export async function recordPayoutAttempt(payload: PayoutAttemptMetadata): Promi
 
 export async function getPayoutRecoveryStatus(txHash: string): Promise<PayoutRecoveryStatus> {
   return client.getPayoutRecoveryStatus(txHash);
+}
+
+// ── Wallet sign-in and account settings (#1719) ──────────────────────────────
+
+/**
+ * Signs in the connected wallet: fetches a one-time challenge, has the wallet
+ * sign it, exchanges the signature for a bearer token, and stores the session.
+ */
+export async function signInWithWallet(
+  walletAddress: string,
+  signMessage: (message: string, address: string) => Promise<string>,
+): Promise<AccountProfile> {
+  const challenge = await client.requestWalletChallenge(walletAddress);
+  const signature = await signMessage(challenge.challenge, walletAddress);
+  const { token, ...profile } = await client.verifyWalletChallenge({
+    walletAddress,
+    challengeId: challenge.challengeId,
+    signature,
+  });
+  setSession({ walletAddress: profile.walletAddress, token });
+  return profile;
+}
+
+export async function getAccountProfile(): Promise<AccountProfile> {
+  return client.getAccountProfile();
+}
+
+export async function updateAccountProfile(update: { alias: string }): Promise<AccountProfile> {
+  return client.updateAccountProfile(update);
+}
+
+export async function requestEmailChange(newEmail: string): Promise<{ success: boolean }> {
+  return client.requestEmailChange(newEmail);
+}
+
+export async function getNotificationPreferences(): Promise<NotificationPreferences> {
+  return client.getNotificationPreferences();
+}
+
+export async function updateNotificationPreferences(
+  preferences: NotificationPreference[],
+): Promise<NotificationPreferences> {
+  return client.updateNotificationPreferences(preferences);
 }
 
 export async function buildCreateSplitXdr(payload: {
