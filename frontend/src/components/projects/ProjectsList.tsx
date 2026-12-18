@@ -10,6 +10,29 @@ import { DashboardGridSkeleton, ListSkeleton } from "../Skeleton";
 import { ProjectCard } from "../ProjectCard";
 import { TransactionReceiptView, type TransactionReceipt } from "../TransactionReceiptView";
 import { ExplorerLink } from "../ExplorerLink";
+import { getSplit } from "@/lib/api";
+import { ProjectLifecycleSection } from "./lifecycle/ProjectLifecycleSection";
+import { getExpirationStatus } from "@/lib/project-expiration";
+import type { LifecycleClient } from "./lifecycle/lifecycle-client";
+
+export type ArchiveFilter = "active" | "archived" | "all";
+
+const ARCHIVE_FILTERS: Array<{ value: ArchiveFilter; label: string }> = [
+  { value: "active", label: "Active" },
+  { value: "archived", label: "Archived" },
+  { value: "all", label: "All" },
+];
+
+/**
+ * Archived = the backend reported `archived: true`. Projects whose status is
+ * unknown (backend could not report it) stay in the active list rather than
+ * disappearing (#1731).
+ */
+export function matchesArchiveFilter(project: SplitProject, filter: ArchiveFilter): boolean {
+  if (filter === "all") return true;
+  const archived = project.archived === true;
+  return filter === "archived" ? archived : !archived;
+}
 
 interface ProjectsListProps {
   wallet: WalletState;
@@ -38,6 +61,10 @@ interface ProjectsListProps {
   // inert `<a>` with no href.
   getExplorerUrl: (hash: string, network: string | null) => string | null;
   getExplorerLabel: (network: string | null) => string | null;
+  /** Loads the latest project state after a lifecycle change. Defaults to `getSplit`. */
+  refreshProject?: (projectId: string) => Promise<SplitProject>;
+  /** Injectable for tests; defaults to the shared API client. */
+  lifecycleClient?: LifecycleClient;
 }
 
 export function ProjectsList({
@@ -64,14 +91,23 @@ export function ProjectsList({
   receipt,
   getExplorerUrl,
   getExplorerLabel,
+  refreshProject = getSplit,
+  lifecycleClient,
 }: ProjectsListProps) {
   const [searchQuery, setSearchQuery] = useState("");
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("active");
+  const [detailArchived, setDetailArchived] = useState<boolean | null>(null);
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
+  const archiveFilteredList = useMemo(
+    () => projectsList.filter((p) => matchesArchiveFilter(p, archiveFilter)),
+    [projectsList, archiveFilter],
+  );
+
   const filteredProjectsList = useMemo(() => {
-    if (!trimmedQuery) return projectsList;
-    return projectsList.filter((p) => {
+    if (!trimmedQuery) return archiveFilteredList;
+    return archiveFilteredList.filter((p) => {
       if (p.title.toLowerCase().includes(trimmedQuery)) return true;
       return p.collaborators.some(
         (collab) =>
@@ -79,9 +115,12 @@ export function ProjectsList({
           collab.address.toLowerCase().includes(trimmedQuery),
       );
     });
-  }, [projectsList, trimmedQuery]);
+  }, [archiveFilteredList, trimmedQuery]);
 
   const isSearchActive = trimmedQuery.length > 0;
+  // Prefer the archive panel's live answer; fall back to the list's value.
+  const isDetailArchived = (detailArchived ?? fetchedProject?.archived) === true;
+  const isDetailExpired = getExpirationStatus(fetchedProject?.expiresAt) === "expired";
   const clearSearch = () => setSearchQuery("");
 
   return (
@@ -153,6 +192,25 @@ export function ProjectsList({
             </button>
           </div>
 
+          <div role="group" aria-label="Filter projects by archive status" className="flex flex-wrap gap-2">
+            {ARCHIVE_FILTERS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={archiveFilter === option.value}
+                onClick={() => setArchiveFilter(option.value)}
+                className={clsx(
+                  "premium-button rounded-2xl border px-5 py-2 text-[10px] font-bold uppercase tracking-widest transition-all",
+                  archiveFilter === option.value
+                    ? "border-greenBright/40 bg-greenBright/10 text-greenBright"
+                    : "border-white/10 bg-white/5 text-muted hover:text-ink",
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+
           {isLoadingProjectsList && projectsList.length === 0 ? (
             <DashboardGridSkeleton />
           ) : filteredProjectsList.length > 0 ? (
@@ -163,12 +221,21 @@ export function ProjectsList({
                   project={p}
                   distributionPaused={adminStatus?.isPaused === true}
                   onSelect={() => {
+                    setDetailArchived(p.archived ?? null);
                     setSelectedProjectId(p.projectId);
                     setFetchedProject(p);
                     fetchHistory(p.projectId);
                   }}
                 />
               ))}
+            </div>
+          ) : archiveFilteredList.length === 0 && projectsList.length > 0 && !isSearchActive ? (
+            <div className="glass-card rounded-[2.5rem] p-12 text-center" data-testid="archive-filter-empty">
+              <p className="text-muted text-sm font-medium">
+                {archiveFilter === "archived"
+                  ? "No archived projects. Archived projects keep their history and appear here."
+                  : "All loaded projects are archived. Switch to Archived to browse them."}
+              </p>
             </div>
           ) : projectsList.length > 0 && isSearchActive ? (
             <div className="glass-card rounded-[2.5rem] p-12 text-center space-y-4">
@@ -241,6 +308,16 @@ export function ProjectsList({
                   <span className="rounded-full bg-white/5 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-muted border border-white/5">
                     {sanitizeText(fetchedProject.projectType)}
                   </span>
+                  {isDetailArchived && (
+                    <span data-testid="detail-archived-badge" className="rounded-full border border-amber-400/20 bg-amber-400/10 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-amber-200">
+                      Archived
+                    </span>
+                  )}
+                  {isDetailExpired && (
+                    <span data-testid="detail-expired-badge" className="rounded-full border border-red-400/20 bg-red-500/10 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-red-300">
+                      Expired
+                    </span>
+                  )}
                 </div>
                 <p className="font-mono text-xs text-muted opacity-60 break-all">{fetchedProject.projectId}</p>
               </div>
@@ -289,7 +366,7 @@ export function ProjectsList({
 
               <div className="space-y-6">
                 <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-muted border-l-2 border-greenBright pl-4">
-                  Transparency History
+                  Transparency History <span className="ml-2 text-[9px] opacity-60">On-chain</span>
                 </h3>
                 <div className="relative space-y-4 before:absolute before:left-[19px] before:top-2 before:h-[calc(100%-16px)] before:w-px before:bg-white/10 max-h-[500px] overflow-y-auto pr-2 custom-scrollbar">
                   {isLoadingHistory ? (
@@ -394,12 +471,21 @@ export function ProjectsList({
                     Number(fetchedProject.balance) <= 0 ||
                     !wallet.connected ||
                     sorobanSplitFlowBusy ||
-                    adminStatus?.isPaused === true
+                    adminStatus?.isPaused === true ||
+                    isDetailArchived ||
+                    isDetailExpired
                   }
                   className="premium-button w-full rounded-2xl bg-greenBright py-6 text-xs font-black uppercase tracking-[0.3em] text-[#0a0a09] shadow-xl shadow-greenBright/10 disabled:opacity-10 disabled:bg-white"
                 >
                   Trigger Distribution
                 </button>
+                {(isDetailArchived || isDetailExpired) && (
+                  <p className="text-center text-[10px] font-bold uppercase tracking-widest text-amber-300">
+                    {isDetailArchived
+                      ? "Distributions are blocked while this project is archived"
+                      : "Distributions are closed because this project has expired"}
+                  </p>
+                )}
                 {adminStatus?.isPaused && (
                   <div className="rounded-2xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-center">
                     <p className="text-[10px] font-bold uppercase tracking-widest text-amber-300">
@@ -427,6 +513,18 @@ export function ProjectsList({
                 )}
               </div>
             </div>
+
+            <ProjectLifecycleSection
+              project={fetchedProject}
+              walletAddress={wallet.connected ? wallet.address : null}
+              onArchivalStatusChange={setDetailArchived}
+              onProjectUpdated={async () => {
+                const latest = await refreshProject(fetchedProject.projectId);
+                setFetchedProject(latest);
+                void onFetchProjectsList(false);
+              }}
+              client={lifecycleClient}
+            />
           </div>
         </div>
       ) : null}
