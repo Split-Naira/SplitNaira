@@ -80,6 +80,15 @@ Only `final` maps to `TransactionStatus = "completed"`. `included` and
   ledger. RPC errors and `NOT_FOUND` results inside the transaction validity
   window remain pending; after the 300-second transaction window plus a
   60-second margin, a still-missing transaction is marked expired/failed.
+- Both recovery routes require a bearer token (#1732). Registration binds the
+  attempt to the authenticated wallet, requires that wallet to be the project
+  owner or a collaborator on-chain, and verifies the hash, source, network,
+  contract, function and project against the transaction envelope before
+  anything is stored (#1733). Lookups for another wallet's attempt return the
+  same 404 as an unknown hash.
+- Pending attempts are also advanced without user action by the scheduled
+  reconciliation worker (#1734, actor `system:payout-reconciler`); see
+  `payout-reconciliation-worker.md`.
 - A confirmed attempt remains completed even if a later read reports a
   conflicting failure. A failed or expired attempt can be retried only by
   building and signing a fresh transaction; the failed signed envelope is never

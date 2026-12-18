@@ -6,6 +6,7 @@ export type TransactionAttemptStatus = (typeof TRANSACTION_ATTEMPT_STATUSES)[num
 @Entity("transaction_attempts")
 @Unique("UQ_transaction_attempts_tx_hash", ["txHash"])
 @Index("IDX_transaction_attempts_source_status", ["sourceAccount", "status"])
+@Index("IDX_transaction_attempts_reconcile", ["status", "nextCheckAt"])
 export class TransactionAttempt {
   @PrimaryGeneratedColumn("uuid")
   id!: string;
@@ -60,4 +61,39 @@ export class TransactionAttempt {
     },
   })
   lastCheckedAt!: number | null;
+
+  // ── Scheduled reconciliation (#1734) ──────────────────────────────────────
+  // A worker leases a row before checking it, so concurrent workers never
+  // reconcile the same attempt at once. A lease that is never released (the
+  // worker crashed) simply expires and the row becomes claimable again.
+
+  /** Worker instance currently holding the lease, or null. */
+  @Column({ type: "varchar", length: 64, nullable: true })
+  leaseOwner!: string | null;
+
+  /** Epoch ms when the current lease lapses. */
+  @Column({
+    type: "bigint",
+    nullable: true,
+    transformer: {
+      to: (value: number | null) => value,
+      from: (value: string | null) => (value === null ? null : Number(value)),
+    },
+  })
+  leaseExpiresAt!: number | null;
+
+  /** Epoch ms before which the worker will not check this row again. */
+  @Column({
+    type: "bigint",
+    nullable: true,
+    transformer: {
+      to: (value: number | null) => value,
+      from: (value: string | null) => (value === null ? null : Number(value)),
+    },
+  })
+  nextCheckAt!: number | null;
+
+  /** Consecutive failed RPC checks; drives exponential backoff. */
+  @Column({ type: "integer", default: 0 })
+  checkFailures!: number;
 }
