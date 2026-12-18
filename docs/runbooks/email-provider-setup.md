@@ -13,11 +13,11 @@ Production supports `EMAIL_PROVIDER=resend`. The console provider only logs and 
 
 The backend does not retry sends or receive provider webhooks, so check bounces and complaints in the Resend dashboard. Failed sends include the HTTP status and, when present, the provider request ID.
 
-| Status | Meaning | Action |
-|---|---|---|
-| 429, 5xx | Temporary | Wait, then trigger the message again |
-| 401, 403 | Bad key or unverified domain | Fix the key or domain first |
-| Other 4xx | Rejected message | Check `EMAIL_FROM` and the recipient |
+| Status    | Meaning                      | Action                               |
+| --------- | ---------------------------- | ------------------------------------ |
+| 429, 5xx  | Temporary                    | Wait, then trigger the message again |
+| 401, 403  | Bad key or unverified domain | Fix the key or domain first          |
+| Other 4xx | Rejected message             | Check `EMAIL_FROM` and the recipient |
 
 ## Troubleshooting
 
