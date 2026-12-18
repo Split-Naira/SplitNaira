@@ -2,13 +2,13 @@
 
 ## History actions (#1797)
 
-| Change | History action | Recorded when |
-|---|---|---|
-| Metadata | `update_metadata` | Unsigned transaction is prepared |
-| Collaborators | `update_collaborators` | Unsigned transaction is prepared |
-| Lock | `lock` | Unsigned transaction is prepared |
-| Archive, restore | `project.archived`, `project.restored` | Off-chain change is saved |
-| Expiration | `expiration.state`, `expiration.reached` | Off-chain state changes |
+| Change           | History action                           | Recorded when                    |
+| ---------------- | ---------------------------------------- | -------------------------------- |
+| Metadata         | `update_metadata`                        | Unsigned transaction is prepared |
+| Collaborators    | `update_collaborators`                   | Unsigned transaction is prepared |
+| Lock             | `lock`                                   | Unsigned transaction is prepared |
+| Archive, restore | `project.archived`, `project.restored`   | Off-chain change is saved        |
+| Expiration       | `expiration.state`, `expiration.reached` | Off-chain state changes          |
 
 A prepared transaction may never be signed, so the first three rows are not proof of an on-chain change. Create, deposit, distribute and claim are on-chain actions; read them from contract events.
 
