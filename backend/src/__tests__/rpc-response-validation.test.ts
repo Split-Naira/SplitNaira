@@ -17,7 +17,7 @@ const loggerMock = vi.hoisted(() => ({
 }));
 vi.mock("../services/logger.js", () => ({ logger: loggerMock }));
 
-import { RpcJsonRpcError, RpcResponseValidationError, translateSorobanError } from "../lib/errors.js";
+import { ErrorCode, RpcJsonRpcError, RpcResponseValidationError, translateSorobanError } from "../lib/errors.js";
 import {
   claimableInfoSchema,
   contractU32Schema,
@@ -457,6 +457,11 @@ describe("translateSorobanError", () => {
     const upstream = new RpcJsonRpcError("getEvents", -32602, "resource not found");
     expect(translateSorobanError(invalid)).toBe(invalid);
     expect(translateSorobanError(upstream)).toBe(upstream);
+  });
+
+  it("maps contract error 23 (InvalidAdmin, #1765) to INVALID_ADMIN", () => {
+    const translated = translateSorobanError(new Error("HostError: Error(Contract, Code(23))"));
+    expect(translated.code).toBe(ErrorCode.INVALID_ADMIN);
   });
 });
 

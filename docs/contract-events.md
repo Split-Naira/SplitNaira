@@ -266,6 +266,73 @@ data:   (GADMIN...XYZ, GDEST...ABC, 1000000, 500000)
   **after** the withdrawal.
 - Amounts in stroops.
 
+### `admin_changed`
+
+Emitted when the contract admin is first configured or handed over (#1765).
+
+| Field | Value |
+|---|---|
+| Topics | `["admin_changed", new_admin: Address]` |
+| Data | `previous_admin: Option<Address>` (`None` on first setup) |
+
+**Notes**
+- Emitted by `set_admin` only when the admin actually changes. Setting the
+  address that already holds the role is a no-op and emits nothing.
+- The previous admin loses every admin power in the same transaction. See
+  [contract-admin-handover.md](./contract-admin-handover.md).
+
+---
+
+## Mutation → event matrix
+
+Every externally visible state change publishes the events below **exactly
+once per call** (#1766). Read-only calls publish nothing, and a call that
+fails publishes nothing, because its events roll back with it. Indexers can
+therefore rebuild contract state from the event stream without polling
+projects. `contracts/event_completeness_tests.rs` pins this table.
+
+| Operation | Entry point | Events, in emission order | Indexed topics |
+|---|---|---|---|
+| Create | `create_project` | `project_created` | `project_id` |
+| Collaborator update | `update_collaborators` | `splits_updated_pending_balance` (only if the project holds a balance), then `collaborators_updated` | `project_id` |
+| Lock | `lock_project` | `project_locked` | `project_id` |
+| Deposit | `deposit` | `deposit_received` | `project_id` |
+| Distribution | `distribute` | one `payment_sent` per positive payout, then `distribution_complete` | `project_id` |
+| Batch distribution | `batch_distribute` | the `distribute` events for each project that distributed | `project_id` |
+| Claim | `claim` | `collaborator_claimed` (none when the claim pays 0) | `project_id` |
+| Pause | `pause_distributions` | `distributions_paused` | `admin` |
+| Unpause | `unpause_distributions` | `distributions_unpaused` | `admin` |
+| Allowlist add | `allow_token` | `token_allowed` | `token` |
+| Allowlist remove | `disallow_token` | `token_disallowed` | `token` |
+| Admin change | `set_admin` | `admin_changed` (none for a same-address no-op) | `new_admin` |
+| Ownership transfer | `transfer_project_ownership` | `ownership_transferred` | `project_id` |
+| Metadata update | `update_project_metadata` | `metadata_updated` | `project_id` |
+| Collaborator cap | `set_max_collaborators` | `max_collaborators_set` | `admin` |
+| Stray-fund recovery | `withdraw_unallocated` | `unallocated_withdrawn` | `token` |
+
+**Intentionally silent.** `refresh_project_storage` only extends storage TTLs,
+and `migrate_flat_to_buckets` only re-indexes existing project IDs. Neither
+changes any value an indexer reconstructs.
+
+**Diagnostic exception.** `get_unallocated_balance` is a read-only view, but
+it publishes `accounting_discrepancy` when the accounted total exceeds the
+contract's token balance. It changes no state. Indexers should treat it as an
+alert, not as a state transition.
+
+### Versioning and migration for consumers
+
+- The snapshot in `contracts/interface/events.contract.json` is versioned with
+  semver. Adding `admin_changed` moved it from **1.0.0 to 1.1.0** (additive).
+- Consumers must ignore unknown event names (`topic[0]`), so new events never
+  break an existing indexer. They must also ignore unknown trailing tuple
+  elements (see above).
+- On a MAJOR bump, the old event keeps being published for one deprecation
+  window next to its `_v2` replacement. Indexers switch to the new name, then
+  drop the old one once the window closes.
+- After any contract change, regenerate the artifacts and commit them together
+  with the change:
+  `npm run events:update && npm run generate:contract-types`.
+
 ---
 
 ## Indexer Quick-Reference
@@ -280,6 +347,7 @@ data:   (GADMIN...XYZ, GDEST...ABC, 1000000, 500000)
 | `metadata_updated` | `update_metadata` | `project_id` |
 | `ownership_transferred` | `transfer_ownership` | `project_id`, `previous_owner`, `new_owner` |
 | `unallocated_withdrawn` | `withdraw_unallocated` | `token`, `admin`, `to`, `amount` |
+| `admin_changed` | `set_admin` | `new_admin`, `previous_admin` |
 
 ---
 

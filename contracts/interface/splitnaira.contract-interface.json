@@ -2,7 +2,7 @@
   "schema": "https://splitnaira.dev/schemas/contract-interface.v1.json",
   "schemaVersion": 1,
   "generatedBy": "contracts/scripts/generate-interface.mjs",
-  "sourceHash": "1cda4046ca11d0bcca72897ce2bbb42addc4cb0b64c751775f24141ab9dfd5e5",
+  "sourceHash": "06138293f496df96f371cfb95c8bb1a8e3eeb781d6be08164ccbafd23bb51014",
   "sources": [
     "contracts/Cargo.toml",
     "contracts/lib.rs",
@@ -1352,6 +1352,11 @@
       "name": "AlreadyClaimed",
       "code": 22,
       "doc": "The claimer has already claimed their entitlement for the current claim epoch (the period since the last deposit or push distribution).  This prevents a participant from draining a project balance by repeatedly claiming against the same entitlement. A new claim becomes available once new funds are deposited or a distribution round settles the current balance."
+    },
+    {
+      "name": "InvalidAdmin",
+      "code": 23,
+      "doc": "The proposed contract admin is not a usable account (#1765): for example the contract's own address, which can never authorize calls."
     }
   ]
 }

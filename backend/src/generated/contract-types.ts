@@ -351,6 +351,7 @@ export const ContractErrors = {
   InvalidMaxCollaborators: 21,
   ArithmeticOverflow: 14,
   AlreadyClaimed: 22,
+  InvalidAdmin: 23,
 } as const;
 
 export type ContractErrorCode = typeof ContractErrors[keyof typeof ContractErrors];
