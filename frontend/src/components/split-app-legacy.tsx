@@ -305,6 +305,8 @@ export function SplitApp({
   const PROJECTS_LIMIT = 10;
   const [projectsListError, setProjectsListError] = useState<string | null>(null);
   const [isProjectsListStale, setIsProjectsListStale] = useState(false);
+  const [projectsSearch, setProjectsSearch] = useState("");
+  const projectsRequestId = useRef(0);
   const [projectFetchError, setProjectFetchError] = useState<string | null>(null);
   const [isProjectStale, setIsProjectStale] = useState(false);
 
@@ -1143,15 +1145,19 @@ export function SplitApp({
   };
 
   // Phase 3: Fetch projects list from backend with pagination
-  const onFetchProjectsList = useCallback(async (loadMore = false) => {
-    if (isLoadingProjectsList) return;
-    if (!loadMore && projectsList.length > 0) return;
-
+  const runProjectsQuery = useCallback(async (loadMore: boolean, search: string) => {
+    const requestId = ++projectsRequestId.current;
     setIsLoadingProjectsList(true);
     setProjectsListError(null);
     try {
       const start = loadMore ? projectsStart : 0;
-      const projects = await listProjects({ start, limit: PROJECTS_LIMIT });
+      const projects = await listProjects({
+        start,
+        limit: PROJECTS_LIMIT,
+        ...(search ? { search } : {}),
+      });
+      // A newer query (e.g. the user kept typing) supersedes this response.
+      if (requestId !== projectsRequestId.current) return;
       
       if (loadMore) {
         setProjectsList(prev => [...prev, ...projects]);
@@ -1164,16 +1170,34 @@ export function SplitApp({
       setProjectsStart(newStart);
       setHasMoreProjects(projects.length === PROJECTS_LIMIT);
       
-      if (projects.length === 0 && !loadMore) {
+      if (projects.length === 0 && !loadMore && !search) {
         notify.info("No projects found.");
       }
     } catch (error) {
+      if (requestId !== projectsRequestId.current) return;
       setProjectsListError("Failed to fetch projects list.");
     } finally {
-      setIsLoadingProjectsList(false);
-      setProjectsListLoaded(true);
+      if (requestId === projectsRequestId.current) {
+        setIsLoadingProjectsList(false);
+        setProjectsListLoaded(true);
+      }
     }
-  }, [isLoadingProjectsList, projectsList.length, projectsStart, listProjects]);
+  }, [projectsStart, listProjects]);
+
+  const onFetchProjectsList = useCallback(async (loadMore = false) => {
+    if (isLoadingProjectsList) return;
+    if (!loadMore && projectsList.length > 0 && !projectsSearch) return;
+    await runProjectsQuery(loadMore, projectsSearch);
+  }, [isLoadingProjectsList, projectsList.length, projectsSearch, runProjectsQuery]);
+
+  // #1751: a changed search query restarts pagination from the first page on
+  // the server instead of filtering only the pages already loaded.
+  const onProjectsSearchChange = useCallback((query: string) => {
+    setProjectsSearch(query);
+    setProjectsStart(0);
+    setHasMoreProjects(true);
+    void runProjectsQuery(false, query);
+  }, [runProjectsQuery]);
 
   const onFetchDashboardData = useCallback(async () => {
     setIsLoadingDashboard(true);
@@ -1597,6 +1621,7 @@ export function SplitApp({
             setSelectedProjectId={setSelectedProjectId}
             projectsList={projectsList}
             onFetchProjectsList={onFetchProjectsList}
+            onSearchChange={onProjectsSearchChange}
             isLoadingProjectsList={isLoadingProjectsList}
             projectsListError={projectsListError}
             isProjectsListStale={isProjectsListStale}

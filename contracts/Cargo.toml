@@ -9,6 +9,7 @@ repository = "https://github.com/Split-Naira/SplitNaira"
 
 [lib]
 name = "splitnaira_contract"
+path = "lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]

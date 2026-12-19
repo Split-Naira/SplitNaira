@@ -14,10 +14,7 @@ extern crate alloc;
 extern crate std;
 
 use super::*;
-use soroban_sdk::{
-    testutils::Address as _,
-    token, Address, Env, String, Symbol, Vec,
-};
+use soroban_sdk::{testutils::Address as _, token, Address, Env, String, Symbol, Vec};
 
 fn create_test_env() -> (Env, Address, Address) {
     let env = Env::default();
@@ -40,7 +37,13 @@ fn make_collaborators(env: &Env, addresses: Vec<Address>, bps: Vec<u32>) -> Vec<
     collabs
 }
 
-fn setup_project(env: &Env, client: &SplitNairaContractClient, admin: &Address, token: &Address, pid: &Symbol) {
+fn setup_project(
+    env: &Env,
+    client: &SplitNairaContractClient,
+    admin: &Address,
+    token: &Address,
+    pid: &Symbol,
+) {
     let alice = Address::generate(env);
     let bob = Address::generate(env);
     let collabs = make_collaborators(
@@ -72,7 +75,10 @@ fn test_transfer_ownership_self_transfer_succeeds_and_owner_unchanged() {
     client.transfer_project_ownership(&pid, &admin, &admin);
 
     let project = client.get_project(&pid).unwrap();
-    assert_eq!(project.owner, admin, "owner must remain the same after self-transfer");
+    assert_eq!(
+        project.owner, admin,
+        "owner must remain the same after self-transfer"
+    );
 }
 
 // ── Repeated transfer ─────────────────────────────────────────────────────────
@@ -112,7 +118,10 @@ fn test_old_owner_cannot_transfer_after_handoff() {
 
     // Old owner (admin) tries to transfer again — must fail with Unauthorized
     let result = client.try_transfer_project_ownership(&pid, &admin, &Address::generate(&env));
-    assert!(result.is_err(), "old owner must not be able to transfer after handoff");
+    assert!(
+        result.is_err(),
+        "old owner must not be able to transfer after handoff"
+    );
 }
 
 // ── Non-owner with pending balance ───────────────────────────────────────────
@@ -193,5 +202,5 @@ fn test_owner_can_transfer_while_pending_payout_exists() {
     let project = client.get_project(&pid).unwrap();
     assert_eq!(project.owner, new_owner);
     // Balance is preserved after ownership transfer
-    assert_eq!(project.balance, 500);
+    assert_eq!(client.get_balance(&pid), 500);
 }
