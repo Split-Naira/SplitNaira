@@ -193,5 +193,5 @@ fn test_owner_can_transfer_while_pending_payout_exists() {
     let project = client.get_project(&pid).unwrap();
     assert_eq!(project.owner, new_owner);
     // Balance is preserved after ownership transfer
-    assert_eq!(project.balance, 500);
+    assert_eq!(client.get_balance(&pid), 500);
 }
