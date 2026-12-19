@@ -26,6 +26,7 @@ export enum ErrorCode {
   ARITHMETIC_OVERFLOW = "ARITHMETIC_OVERFLOW",
   INSUFFICIENT_UNALLOCATED = "INSUFFICIENT_UNALLOCATED",
   DISTRIBUTIONS_PAUSED = "DISTRIBUTIONS_PAUSED",
+  INVALID_ADMIN = "INVALID_ADMIN",
 
   // Account/Chain State
   ACCOUNT_NOT_FOUND = "ACCOUNT_NOT_FOUND",
@@ -202,6 +203,11 @@ const CONTRACT_ERROR_MAP: Record<number, { code: ErrorCode; message: string; rem
     code: ErrorCode.DISTRIBUTIONS_PAUSED,
     message: "Distributions are paused",
     remediation: { message: "The admin has temporarily paused all distributions.", action: "Try Later" }
+  },
+  23: {
+    code: ErrorCode.INVALID_ADMIN,
+    message: "Invalid contract admin",
+    remediation: { message: "The proposed admin cannot authorize calls. Use a Stellar account (ideally multisig), not the contract address." }
   }
 };
 

@@ -635,6 +635,31 @@ impl Publishable for MaxCollaboratorsUpdated {
     }
 }
 
+// ---------------------------------------------------------------------------
+// AdminChanged
+// ---------------------------------------------------------------------------
+
+/// Emitted when the contract admin is set for the first time or handed over
+/// to a new address via `set_admin` (#1765, #1766). Setting the admin to the
+/// address that already holds the role is a no-op and emits nothing.
+///
+/// **Topics:** `["admin_changed", new_admin]`
+/// **Data:** `previous_admin` (`Option<Address>`; `None` on first setup)
+#[derive(Clone, Debug)]
+pub struct AdminChanged {
+    pub previous_admin: Option<Address>,
+    pub new_admin: Address,
+}
+
+impl Publishable for AdminChanged {
+    fn publish(&self, env: &Env) {
+        env.events().publish(
+            (Symbol::new(env, "admin_changed"), self.new_admin.clone()),
+            self.previous_admin.clone(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod event_snapshot_tests {
     //! Event schema snapshot tests (see docs/event_schema_snapshot_tests.md

@@ -53,7 +53,13 @@ This document defines the public interface exposed by `SplitNairaContract` in `c
 Sets or rotates contract admin.
 
 - Auth: `admin` (first setup) or current admin (rotation).
-- Errors: `Unauthorized` via auth checks.
+- Setting the current admin again is a no-op (no write, no event).
+- Emits `admin_changed` on every effective change. The previous admin loses
+  admin powers immediately, and project ownership is unaffected.
+- Errors: `InvalidAdmin` (23) for the contract's own address; `Unauthorized`
+  via auth checks.
+- Recovery model and multisig requirement: see
+  [docs/contract-admin-handover.md](../docs/contract-admin-handover.md).
 
 ### `allow_token(admin: Address, token: Address) -> Result<(), SplitError>`
 

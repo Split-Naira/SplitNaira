@@ -112,6 +112,10 @@ pub enum SplitError {
     /// available once new funds are deposited or a distribution round settles
     /// the current balance.
     AlreadyClaimed = 22,
+
+    /// The proposed contract admin is not a usable account (#1765): for
+    /// example the contract's own address, which can never authorize calls.
+    InvalidAdmin = 23,
 }
 
 impl SplitError {

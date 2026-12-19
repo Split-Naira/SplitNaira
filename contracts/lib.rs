@@ -17,13 +17,18 @@ const MAX_PROJECT_PAGE_SIZE: u32 = 200;
 mod errors;
 mod events;
 use events::{
-    AccountingDiscrepancy, CollaboratorClaimed, CollaboratorsUpdated, DepositReceived,
-    DistributionComplete, DistributionsPaused, DistributionsUnpaused, MaxCollaboratorsUpdated,
-    MetadataUpdated, OwnershipTransferred, PaymentSent, ProjectCreated, ProjectLocked, Publishable,
-    SplitsUpdatedWithPendingBalance, TokenAllowed, TokenDisallowed, UnallocatedWithdrawn,
+    AccountingDiscrepancy, AdminChanged, CollaboratorClaimed, CollaboratorsUpdated,
+    DepositReceived, DistributionComplete, DistributionsPaused, DistributionsUnpaused,
+    MaxCollaboratorsUpdated, MetadataUpdated, OwnershipTransferred, PaymentSent, ProjectCreated,
+    ProjectLocked, Publishable, SplitsUpdatedWithPendingBalance, TokenAllowed, TokenDisallowed,
+    UnallocatedWithdrawn,
 };
 #[cfg(test)]
+mod accounted_balance_overflow_tests;
+#[cfg(test)]
 mod address_validation_tests;
+#[cfg(test)]
+mod admin_handover_tests;
 #[cfg(test)]
 mod admin_token_authorization_tests;
 #[cfg(test)]
@@ -46,6 +51,8 @@ mod distribution_rollback_tests;
 mod duplicate_claim_tests;
 #[cfg(test)]
 mod duplicate_collaborator_tests;
+#[cfg(test)]
+mod event_completeness_tests;
 #[cfg(test)]
 mod failure_invariant_tests;
 #[cfg(test)]
@@ -248,18 +255,44 @@ impl SplitNairaContract {
     ///
     /// If admin is not set yet, `admin` must authorize this call.
     /// If admin is already set, the current admin must authorize this call.
+    ///
+    /// Handover semantics (#1765):
+    /// - the new admin takes effect immediately; the previous admin loses
+    ///   every admin power in the same transaction;
+    /// - setting the address that already holds the role is an authorized
+    ///   no-op: nothing is written and no event is emitted;
+    /// - the contract's own address is rejected with `InvalidAdmin`, since it
+    ///   can never authorize admin calls and would brick administration;
+    /// - project ownership is never affected by an admin change.
+    ///
+    /// Every effective change emits `admin_changed` (topics
+    /// `["admin_changed", new_admin]`, data `previous_admin`). See
+    /// `docs/contract-admin-handover.md` for the recovery model.
     pub fn set_admin(env: Env, admin: Address) -> Result<(), SplitError> {
-        if let Some(current_admin) = env
+        let previous = env
             .storage()
             .persistent()
-            .get::<DataKey, Address>(&DataKey::Admin)
-        {
+            .get::<DataKey, Address>(&DataKey::Admin);
+
+        if let Some(current_admin) = previous.clone() {
             current_admin.require_auth();
         } else {
             admin.require_auth();
         }
 
+        if admin == env.current_contract_address() {
+            return Err(SplitError::InvalidAdmin);
+        }
+        if previous.as_ref() == Some(&admin) {
+            return Ok(());
+        }
+
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        AdminChanged {
+            previous_admin: previous,
+            new_admin: admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -661,22 +694,31 @@ impl SplitNairaContract {
         // Note: The token_client is derived directly from `project.token`.
         // This makes it correct by construction. If the user approved a different token,
         // the `token_client.transfer` call will simply fail at the Soroban level.
-        let token_client = token::Client::new(&env, &project.token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&from, &contract_address, &amount);
-
         let prev_balance: i128 = env
             .storage()
             .persistent()
             .get::<DataKey, i128>(&DataKey::ProjectBalance(project_id.clone()))
             .unwrap_or(0);
 
-        let new_balance = prev_balance + amount;
+        // Validate every total this deposit changes *before* any token moves or
+        // storage write (#1764), so an overflow is reported as an explicit
+        // `ArithmeticOverflow` and leaves balances and accounting untouched.
+        let new_balance = prev_balance
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::get_accounted_balance(&env, &project.token)?
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
+        let token_client = token::Client::new(&env, &project.token);
+        let contract_address = env.current_contract_address();
+        token_client.transfer(&from, &contract_address, &amount);
+
         env.storage()
             .persistent()
             .set(&DataKey::ProjectBalance(project_id.clone()), &new_balance);
         Self::bump_project_ttl(&env, &project_id);
-        Self::adjust_accounted_token_balance(&env, &project.token, amount)?;
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
         // New funds open a fresh claim window for every collaborator.
         Self::bump_claim_epoch(&env, &project_id);
 
@@ -750,59 +792,82 @@ impl SplitNairaContract {
         let token_client = token::Client::new(&env, &project.token);
         let contract_address = env.current_contract_address();
 
-        let mut total_sent: i128 = 0;
+        // Plan the whole round before any transfer or write (#1764): every
+        // share, per-collaborator claimed total and project/token total is
+        // computed with checked arithmetic first, so an overflow returns
+        // `ArithmeticOverflow` with nothing paid out or recorded.
         let last_index = project.collaborators.len() - 1;
-
+        let mut payouts: Vec<(Address, i128, i128)> = Vec::new(&env);
+        let mut total_sent: i128 = 0;
         for (i, collab) in project.collaborators.iter().enumerate() {
-            // Calculate share using basis points
-            // For last collaborator, send remainder to avoid dust from rounding
+            // For the last collaborator, send the remainder so no dust is left.
             let amount = if i == last_index as usize {
-                balance - total_sent
+                balance
+                    .checked_sub(total_sent)
+                    .ok_or(SplitError::ArithmeticOverflow)?
             } else {
-                (balance * collab.basis_points as i128) / 10_000
+                Self::bps_share(balance, collab.basis_points)
             };
-
-            if amount > 0 {
-                token_client.transfer(&contract_address, &collab.address, &amount);
-
-                // Update claimed ledger
-                let prev_claimed: i128 = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, i128>(&DataKey::Claimed(
-                        project_id.clone(),
-                        collab.address.clone(),
-                    ))
-                    .unwrap_or(0);
-                env.storage().persistent().set(
-                    &DataKey::Claimed(project_id.clone(), collab.address.clone()),
-                    &(prev_claimed + amount),
-                );
-                Self::bump_claimed_ttl(&env, &project_id, &collab.address);
-
-                total_sent += amount;
-
-                PaymentSent {
-                    project_id: project_id.clone(),
-                    recipient: collab.address.clone(),
-                    amount,
-                }
-                .publish(&env);
+            if amount <= 0 {
+                continue;
             }
+            let prev_claimed: i128 = env
+                .storage()
+                .persistent()
+                .get::<DataKey, i128>(&DataKey::Claimed(
+                    project_id.clone(),
+                    collab.address.clone(),
+                ))
+                .unwrap_or(0);
+            let new_claimed = prev_claimed
+                .checked_add(amount)
+                .ok_or(SplitError::ArithmeticOverflow)?;
+            total_sent = total_sent
+                .checked_add(amount)
+                .ok_or(SplitError::ArithmeticOverflow)?;
+            payouts.push_back((collab.address.clone(), amount, new_claimed));
         }
 
-        let remaining_balance = balance - total_sent;
+        let remaining_balance = balance
+            .checked_sub(total_sent)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::checked_accounted_after(&env, &project.token, -total_sent)?;
+        let new_total_distributed = project
+            .total_distributed
+            .checked_add(total_sent)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_round = project
+            .distribution_round
+            .checked_add(1)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
+        for (recipient, amount, new_claimed) in payouts.iter() {
+            token_client.transfer(&contract_address, &recipient, &amount);
+            env.storage().persistent().set(
+                &DataKey::Claimed(project_id.clone(), recipient.clone()),
+                &new_claimed,
+            );
+            Self::bump_claimed_ttl(&env, &project_id, &recipient);
+
+            PaymentSent {
+                project_id: project_id.clone(),
+                recipient,
+                amount,
+            }
+            .publish(&env);
+        }
+
         env.storage().persistent().set(
             &DataKey::ProjectBalance(project_id.clone()),
             &remaining_balance,
         );
-        Self::adjust_accounted_token_balance(&env, &project.token, -total_sent)?;
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
         // Settling the pending balance opens a fresh claim window for the
         // next round of funds.
         Self::bump_claim_epoch(&env, &project_id);
 
-        project.total_distributed += total_sent;
-        project.distribution_round += 1;
+        project.total_distributed = new_total_distributed;
+        project.distribution_round = new_round;
         env.storage()
             .persistent()
             .set(&DataKey::Project(project_id.clone()), &project);
@@ -912,35 +977,48 @@ impl SplitNairaContract {
             return Ok(0);
         }
 
-        let amount = (balance * basis_points as i128) / 10_000;
+        let amount = Self::bps_share(balance, basis_points);
         if amount <= 0 {
             return Ok(0);
         }
 
+        // Validate every total this claim changes before any write or token
+        // transfer (#1764).
+        let new_balance = balance
+            .checked_sub(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::checked_accounted_after(&env, &project.token, -amount)?;
+        let new_total_distributed = project
+            .total_distributed
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let prev_claimed: i128 = env
+            .storage()
+            .persistent()
+            .get::<DataKey, i128>(&DataKey::Claimed(project_id.clone(), claimer.clone()))
+            .unwrap_or(0);
+        let new_claimed = prev_claimed
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
         // Reduce project balance
-        env.storage().persistent().set(
-            &DataKey::ProjectBalance(project_id.clone()),
-            &(balance - amount),
-        );
-        Self::adjust_accounted_token_balance(&env, &project.token, -amount)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProjectBalance(project_id.clone()), &new_balance);
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
 
         // Record the payout in the project distribution totals.
         let mut updated_project = project.clone();
-        updated_project.total_distributed += amount;
+        updated_project.total_distributed = new_total_distributed;
         env.storage()
             .persistent()
             .set(&DataKey::Project(project_id.clone()), &updated_project);
         Self::bump_project_ttl(&env, &project_id);
 
         // Update per-address claimed ledger
-        let prev_claimed: i128 = env
-            .storage()
-            .persistent()
-            .get::<DataKey, i128>(&DataKey::Claimed(project_id.clone(), claimer.clone()))
-            .unwrap_or(0);
         env.storage().persistent().set(
             &DataKey::Claimed(project_id.clone(), claimer.clone()),
-            &(prev_claimed + amount),
+            &new_claimed,
         );
         env.storage().persistent().set(
             &DataKey::LastClaimAmount(project_id.clone(), claimer.clone()),
@@ -1732,30 +1810,45 @@ impl SplitNairaContract {
         Self::sum_project_balances_for_token(env, token)
     }
 
-    fn adjust_accounted_token_balance(
+    /// `floor(amount * basis_points / 10_000)` without the intermediate
+    /// product, so it is exact for every non-negative `amount` up to
+    /// `i128::MAX` (#1764). Splits `amount` into `q * 10_000 + r`; both
+    /// partial products are bounded by `amount`, so neither can overflow.
+    /// Identical to the previous `(amount * bps) / 10_000` wherever that did
+    /// not overflow.
+    fn bps_share(amount: i128, basis_points: u32) -> i128 {
+        let bps = basis_points as i128;
+        let q = amount / 10_000;
+        let r = amount % 10_000;
+        q * bps + (r * bps) / 10_000
+    }
+
+    /// The accounted total for `token` after applying `delta`, with overflow
+    /// and underflow (a negative total) reported as `ArithmeticOverflow`.
+    /// Seeds from the live project sum when no cache exists yet (legacy state).
+    fn checked_accounted_after(
         env: &Env,
         token: &Address,
         delta: i128,
-    ) -> Result<(), SplitError> {
+    ) -> Result<i128, SplitError> {
+        let next = Self::get_accounted_balance(env, token)?
+            .checked_add(delta)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        if next < 0 {
+            return Err(SplitError::ArithmeticOverflow);
+        }
+        Ok(next)
+    }
+
+    /// Write a pre-validated accounted total for `token` and renew its TTL.
+    fn set_accounted_token_balance(env: &Env, token: &Address, value: i128) {
         let key = DataKey::AccountedTokenBalance(token.clone());
-        // Precondition: every caller has already written the new
-        // `ProjectBalance`. When the cache is missing (state created before the
-        // cache existed), seed it from the live sum, which already includes
-        // `delta`. Seeding from 0 would drop pre-existing project funds from
-        // the accounted total and expose them to `withdraw_unallocated`.
-        let next = match env.storage().persistent().get::<DataKey, i128>(&key) {
-            Some(prev) => prev
-                .checked_add(delta)
-                .ok_or(SplitError::ArithmeticOverflow)?,
-            None => Self::sum_project_balances_for_token(env, token)?,
-        };
-        env.storage().persistent().set(&key, &next);
+        env.storage().persistent().set(&key, &value);
         env.storage().persistent().extend_ttl(
             &key,
             PROJECT_TTL_THRESHOLD_LEDGERS,
             PROJECT_TTL_BUMP_LEDGERS,
         );
-        Ok(())
     }
 
     fn sum_project_balances_for_token(env: &Env, token: &Address) -> Result<i128, SplitError> {
