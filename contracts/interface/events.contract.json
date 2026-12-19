@@ -1,6 +1,6 @@
 {
   "schema": "splitnaira.event-contract",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "source": "contracts/events.rs",
   "events": {
     "accounting_discrepancy": {
@@ -33,6 +33,34 @@
             "kind": "field",
             "field": "accounted_balance",
             "type": "i128"
+          }
+        ]
+      }
+    },
+    "admin_changed": {
+      "struct": "AdminChanged",
+      "topics": [
+        {
+          "position": 0,
+          "kind": "symbol",
+          "value": "admin_changed",
+          "type": "Symbol"
+        },
+        {
+          "position": 1,
+          "kind": "field",
+          "field": "new_admin",
+          "type": "Address"
+        }
+      ],
+      "data": {
+        "shape": "single",
+        "fields": [
+          {
+            "position": 0,
+            "kind": "field",
+            "field": "previous_admin",
+            "type": "Option<Address>"
           }
         ]
       }

@@ -30,6 +30,7 @@ import { Button } from "../Button";
 import { Card, SectionHeader, StatCard, StatusBadge } from "../ui/Card";
 import { Skeleton } from "../Skeleton";
 import { ProjectCard } from "../ProjectCard";
+import { OnboardingChecklist } from "../onboarding/OnboardingChecklist";
 
 export interface AllowlistActionResult {
   action: "allow" | "disallow";
@@ -247,6 +248,14 @@ export function DashboardView({
 
   return (
     <div className="space-y-8">
+      {/* First-time creator checklist (#1754) */}
+      <OnboardingChecklist
+        wallet={wallet}
+        projects={dashboardData}
+        isLoading={isLoadingDashboard}
+        onNavigate={setActiveTab}
+      />
+
       {/* Summary */}
       <section aria-label="Summary" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {isLoadingDashboard ? (
