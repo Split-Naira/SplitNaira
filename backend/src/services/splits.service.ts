@@ -1,3 +1,4 @@
+import { searchProjects, type ProjectSearchResult } from "./project-search.js";
 import { z } from "zod";
 import {
   Address,
@@ -240,30 +241,21 @@ export async function listProjects(
   if (!search && !type) {
     return fetchProjectsFromContract(start, limit);
   }
+  return (await searchProjectsPage(start, limit, search, type)).items;
+}
 
-  const maxFetch = 1000;
-  const allProjects = await fetchProjectsFromContract(0, maxFetch);
-
-  let filtered: unknown[] = allProjects;
-  if (search) {
-    const q = search.toLowerCase();
-    filtered = filtered.filter((p) => {
-      const row = p as Record<string, unknown>;
-      return (
-        String(row.title ?? "").toLowerCase().includes(q) ||
-        String(row.projectId ?? "").toLowerCase().includes(q)
-      );
-    });
-  }
-  if (type) {
-    const t = type.toLowerCase();
-    filtered = filtered.filter((p) => {
-      const row = p as Record<string, unknown>;
-      return String(row.projectType ?? "").toLowerCase() === t;
-    });
-  }
-
-  return filtered.slice(start, start + limit);
+/**
+ * Server-side search across the whole project index (#1751). Returns the
+ * requested slice of matches plus the total number of matches, so the API can
+ * report `total`/`hasMore` for the active query rather than for all projects.
+ */
+export async function searchProjectsPage(
+  start: number,
+  limit: number,
+  search?: string,
+  type?: string,
+): Promise<ProjectSearchResult> {
+  return searchProjects((s, l) => fetchProjectsFromContract(s, l), { start, limit, search, type });
 }
 
 export async function fetchProjectById(projectId: string) {

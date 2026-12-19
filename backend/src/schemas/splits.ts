@@ -1,3 +1,8 @@
+import {
+  MAX_SEARCH_QUERY_LENGTH,
+  MAX_TYPE_FILTER_LENGTH,
+  normalizeSearchQuery,
+} from "../services/project-search.js";
 import { z } from "zod";
 import { CollaboratorSchema } from "../generated/contract-types.js";
 import { Address } from "@stellar/stellar-sdk";
@@ -179,8 +184,24 @@ export const allowlistQuerySchema = z.object({
 export const listProjectsSchema = z.object({
   start: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(100).default(10),
-  search: z.string().optional(),
-  type: z.string().optional(),
+  // #1751: searches title, project ID, collaborator alias and address.
+  // Normalized (NFKC, trimmed, whitespace collapsed, lower-cased); an empty
+  // query after normalization means "no search".
+  search: z
+    .string()
+    .max(MAX_SEARCH_QUERY_LENGTH * 2, `search must be at most ${MAX_SEARCH_QUERY_LENGTH} characters`)
+    .transform((value) => normalizeSearchQuery(value))
+    .refine((value) => value.length <= MAX_SEARCH_QUERY_LENGTH, {
+      message: `search must be at most ${MAX_SEARCH_QUERY_LENGTH} characters`,
+    })
+    .transform((value) => (value.length > 0 ? value : undefined))
+    .optional(),
+  type: z
+    .string()
+    .trim()
+    .max(MAX_TYPE_FILTER_LENGTH, `type must be at most ${MAX_TYPE_FILTER_LENGTH} characters`)
+    .transform((value) => (value.length > 0 ? value.toLowerCase() : undefined))
+    .optional(),
   cursor: z.string().optional(),
 });
 

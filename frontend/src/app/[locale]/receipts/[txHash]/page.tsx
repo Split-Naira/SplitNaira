@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { PrintReceiptButton } from "./PrintReceiptButton";
+import { safeTransactionsReturnTo } from "@/lib/transaction-history-filters";
 
 interface Receipt {
   reference: string;
@@ -14,10 +15,15 @@ interface Receipt {
 
 export default async function ReceiptPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ txHash: string }>;
+  searchParams?: Promise<{ returnTo?: string | string[] }>;
 }) {
   const { txHash } = await params;
+  // #1752: link back to the filtered history the user came from.
+  const rawReturnTo = (await searchParams)?.returnTo;
+  const returnTo = safeTransactionsReturnTo(Array.isArray(rawReturnTo) ? rawReturnTo[0] : rawReturnTo);
   if (!/^[a-fA-F0-9]{64}$/.test(txHash)) notFound();
 
   const baseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001";
@@ -50,6 +56,11 @@ export default async function ReceiptPage({
 
   return (
     <main className="mx-auto max-w-2xl px-6 py-16 text-ink print:bg-white print:text-black">
+      {returnTo && (
+        <a href={returnTo} className="mb-6 inline-block text-sm text-greenBright underline print:hidden">
+          ← Back to transactions
+        </a>
+      )}
       <header className="mb-8 flex items-start justify-between gap-4">
         <div>
           <p className="text-sm font-semibold uppercase tracking-widest text-greenBright print:text-black">SplitNaira</p>

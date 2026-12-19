@@ -13,6 +13,7 @@ import {
   encodeCursor,
   fetchProjectById,
   listProjects as listProjectsService,
+  searchProjectsPage,
   serializeBigInts,
   simulateReadOnlyContractCall,
 } from "../services/splits.service.js";
@@ -91,14 +92,23 @@ export class SplitsController {
 
       // Sequential on purpose: a deterministic RPC call order keeps retries,
       // rate limiting and test fixtures predictable.
-      const projects = await annotateArchival(
-        (await listProjectsService(start, limit, search, type)) as Record<string, unknown>[],
-      );
-      const total = await simulateReadOnlyContractCall("get_project_count");
-
-      const totalCount = total
-        ? decodeContractValue("simulateTransaction:get_project_count", contractU32Schema, total)
-        : 0;
+      let projects: Record<string, unknown>[];
+      let totalCount: number;
+      if (search || type) {
+        // #1751: search runs over the whole index on the server, so `total`
+        // and `hasMore` describe the matches for this query, not all projects.
+        const result = await searchProjectsPage(start, limit, search, type);
+        projects = await annotateArchival(result.items as Record<string, unknown>[]);
+        totalCount = result.total;
+      } else {
+        projects = await annotateArchival(
+          (await listProjectsService(start, limit, search, type)) as Record<string, unknown>[],
+        );
+        const total = await simulateReadOnlyContractCall("get_project_count");
+        totalCount = total
+          ? decodeContractValue("simulateTransaction:get_project_count", contractU32Schema, total)
+          : 0;
+      }
 
       const hasMore = start + projects.length < totalCount;
       const nextCursor = hasMore ? encodeCursor(start + limit) : null;
