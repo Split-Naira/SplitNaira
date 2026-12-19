@@ -41,6 +41,8 @@ mod deposit_boundary_tests;
 #[cfg(test)]
 mod deposit_property_tests;
 #[cfg(test)]
+mod distribution_rollback_tests;
+#[cfg(test)]
 mod duplicate_claim_tests;
 #[cfg(test)]
 mod duplicate_collaborator_tests;
@@ -50,6 +52,12 @@ mod failure_invariant_tests;
 mod hardening_tests;
 #[cfg(test)]
 mod lifecycle_integration_tests;
+#[cfg(test)]
+mod metadata_alias_boundary_tests;
+#[cfg(test)]
+mod ownership_transfer_edge_tests;
+#[cfg(test)]
+mod pagination_boundary_tests;
 mod pause_claim_tests;
 #[cfg(test)]
 mod pause_state_transition_tests;
@@ -61,12 +69,6 @@ mod reliability_tests;
 mod tests;
 #[cfg(test)]
 mod ttl_renewal_tests;
-#[cfg(test)]
-mod metadata_alias_boundary_tests;
-#[cfg(test)]
-mod ownership_transfer_edge_tests;
-#[cfg(test)]
-mod distribution_rollback_tests;
 
 use errors::SplitError;
 
@@ -1522,56 +1524,108 @@ impl SplitNairaContract {
         Ok(())
     }
 
-    /// Reads project IDs from the bucketed index for the requested range.
-    /// Falls back to the flat ProjectIds Vec if bucketed index is empty.
+    /// Reads project IDs for the requested page (#1762).
+    ///
+    /// Pagination contract (see docs/contract-project-pagination.md):
+    /// - The canonical order is every bucketed ID in bucket/slot order,
+    ///   followed by any legacy flat-index (`ProjectIds`) IDs that are not yet
+    ///   bucketed, in legacy order. A page `(start, limit)` is the slice
+    ///   `[start, start + min(limit, MAX_PROJECT_PAGE_SIZE))` of that order.
+    /// - Concatenating consecutive pages returns every indexed ID exactly
+    ///   once: no duplicates, no omissions, including across bucket boundaries
+    ///   and across the bucket → legacy transition of a partially migrated index.
+    /// - Bucket positions are fixed-size slots (`PROJECT_ID_BUCKET_SIZE`), so a
+    ///   missing bucket record or a short non-final bucket leaves a gap in
+    ///   positions; a page may then hold fewer than `limit` IDs, but paging on
+    ///   by `limit` still never skips or repeats an ID.
+    /// - `limit == 0`, `start` past the end and `start` near `u32::MAX` return
+    ///   an empty page; positions never overflow (saturating arithmetic).
     fn get_project_ids_from_buckets(env: &Env, start: u32, limit: u32) -> Vec<Symbol> {
         let limit = limit.min(MAX_PROJECT_PAGE_SIZE);
+        let mut ids = Vec::new(env);
+        if limit == 0 {
+            return ids;
+        }
+        let end = start.saturating_add(limit);
+
         let bucket_count: u32 = env
             .storage()
             .persistent()
             .get::<DataKey, u32>(&DataKey::ProjectIdsBucketCount)
             .unwrap_or(0);
 
+        // 1. Bucketed slots: [0, bucket_slots).
+        let mut bucket_slots: u32 = 0;
         if bucket_count > 0 {
-            let mut ids = Vec::new(env);
+            let last_len = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(bucket_count - 1))
+                .map(|b| b.len())
+                .unwrap_or(0);
+            bucket_slots = (bucket_count - 1)
+                .saturating_mul(PROJECT_ID_BUCKET_SIZE)
+                .saturating_add(last_len);
+
             let mut idx = start;
-            let end = start.saturating_add(limit);
-            while idx < end {
+            while idx < end && idx < bucket_slots {
                 let bucket = idx / PROJECT_ID_BUCKET_SIZE;
                 if bucket >= bucket_count {
                     break;
                 }
                 let offset = idx % PROJECT_ID_BUCKET_SIZE;
+                let next_bucket_start = (bucket + 1).saturating_mul(PROJECT_ID_BUCKET_SIZE);
                 let bucket_data: Vec<Symbol> = env
                     .storage()
                     .persistent()
                     .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(bucket))
                     .unwrap_or(Vec::new(env));
-                let remaining_in_bucket = bucket_data.len().saturating_sub(offset as u32);
-                if remaining_in_bucket == 0 {
-                    let next_bucket_idx = (bucket + 1) * PROJECT_ID_BUCKET_SIZE;
-                    if next_bucket_idx <= idx {
-                        break;
-                    }
-                    idx = next_bucket_idx;
-                    continue;
-                }
-                let needed = end.saturating_sub(idx);
-                let take = remaining_in_bucket.min(needed);
+                let remaining_in_bucket = bucket_data.len().saturating_sub(offset);
+                let take = remaining_in_bucket.min(end.saturating_sub(idx));
                 for i in 0..take {
                     if let Some(id) = bucket_data.get(offset + i) {
                         ids.push_back(id);
                     }
                 }
-                idx += take;
+                // Skip the rest of a short/missing bucket's slots.
+                idx = if take < remaining_in_bucket {
+                    idx + take
+                } else {
+                    next_bucket_start
+                };
             }
-            ids
-        } else {
-            env.storage()
+        }
+
+        // 2. Legacy flat IDs not yet bucketed: [bucket_slots, ...).
+        if end > bucket_slots {
+            if let Some(flat) = env
+                .storage()
                 .persistent()
                 .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
-                .unwrap_or(Vec::new(env))
+            {
+                let bucketed = if bucket_count > 0 {
+                    Self::get_bucketed_project_ids(env)
+                } else {
+                    Vec::new(env)
+                };
+                let skip = start.saturating_sub(bucket_slots);
+                let mut position: u32 = 0;
+                for id in flat.iter() {
+                    if ids.len() >= limit {
+                        break;
+                    }
+                    if bucketed.contains(&id) {
+                        continue;
+                    }
+                    if position >= skip {
+                        ids.push_back(id);
+                    }
+                    position += 1;
+                }
+            }
         }
+
+        ids
     }
 
     /// Loads all project IDs: the bucketed index plus any legacy flat-index IDs

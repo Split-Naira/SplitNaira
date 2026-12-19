@@ -207,6 +207,40 @@ export interface ListProjectsParams {
   type?: string;
 }
 
+/** One payout record from `GET /transactions/history` (#1752). */
+export interface TransactionHistoryRecord {
+  id: string;
+  roundId: string;
+  recipient: string;
+  /** Exact amount as a decimal string; never converted to a float. */
+  amount: string;
+  token: string;
+  /** Unix seconds. */
+  timestamp: number;
+  txHash: string;
+  status: "pending" | "completed" | "failed";
+}
+
+export interface TransactionHistoryQuery {
+  walletAddress?: string;
+  /** Unix seconds, inclusive. */
+  startDate?: number;
+  /** Unix seconds, inclusive. */
+  endDate?: number;
+  status?: "pending" | "completed" | "failed";
+  limit?: number;
+  cursor?: string;
+}
+
+export interface TransactionHistoryPage {
+  transactions: TransactionHistoryRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
 export interface WithdrawUnallocatedPayload {
   admin: string;
   token: string;
@@ -866,6 +900,21 @@ export class ApiClient {
       "Failed to fetch projects",
     );
     return unwrapProjectList(body).map(mapProjectToCamelCase);
+  }
+
+  async getTransactionHistory(params: TransactionHistoryQuery = {}): Promise<TransactionHistoryPage> {
+    const query = new URLSearchParams();
+    if (params.walletAddress) query.set("walletAddress", params.walletAddress);
+    if (params.startDate !== undefined) query.set("startDate", String(params.startDate));
+    if (params.endDate !== undefined) query.set("endDate", String(params.endDate));
+    if (params.status) query.set("status", params.status);
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.cursor) query.set("cursor", params.cursor);
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return this.requestJson<TransactionHistoryPage>(
+      `/transactions/history${suffix}`,
+      "Failed to fetch transaction history",
+    );
   }
 
   async getClaimable(

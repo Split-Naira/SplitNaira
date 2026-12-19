@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useDebounce } from "@/hooks/useDebounce";
 import { clsx } from "clsx";
 import { sanitizeText } from "@/lib/security";
 import type { SplitProject } from "@/lib/stellar";
@@ -14,6 +15,19 @@ import { getSplit } from "@/lib/api";
 import { ProjectLifecycleSection } from "./lifecycle/ProjectLifecycleSection";
 import { getExpirationStatus } from "@/lib/project-expiration";
 import type { LifecycleClient } from "./lifecycle/lifecycle-client";
+
+/** Debounce before a search query is sent to the server (#1751). */
+export const PROJECT_SEARCH_DEBOUNCE_MS = 300;
+/** Mirrors the backend limit on `search` (backend/src/services/project-search.ts). */
+export const MAX_PROJECT_SEARCH_LENGTH = 100;
+
+/**
+ * Same normalization the backend applies, so the in-memory filter and the
+ * server-side search agree on what matches.
+ */
+export function normalizeProjectSearch(raw: string): string {
+  return raw.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
 
 export type ArchiveFilter = "active" | "archived" | "all";
 
@@ -65,6 +79,11 @@ interface ProjectsListProps {
   refreshProject?: (projectId: string) => Promise<SplitProject>;
   /** Injectable for tests; defaults to the shared API client. */
   lifecycleClient?: LifecycleClient;
+  /**
+   * Called with the debounced, normalized query whenever it changes, so the
+   * parent can run the search on the server from the first page (#1751).
+   */
+  onSearchChange?: (query: string) => void;
 }
 
 export function ProjectsList({
@@ -93,12 +112,25 @@ export function ProjectsList({
   getExplorerLabel,
   refreshProject = getSplit,
   lifecycleClient,
+  onSearchChange,
 }: ProjectsListProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [archiveFilter, setArchiveFilter] = useState<ArchiveFilter>("active");
   const [detailArchived, setDetailArchived] = useState<boolean | null>(null);
 
-  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const trimmedQuery = normalizeProjectSearch(searchQuery);
+  const debouncedQuery = useDebounce(trimmedQuery, PROJECT_SEARCH_DEBOUNCE_MS);
+  const lastSentQuery = useRef("");
+
+  // Server-side search (#1751): matches outside the loaded pages are only
+  // found if the backend runs the query. Each new query restarts from the
+  // first page; the parent resets its cursor.
+  useEffect(() => {
+    if (!onSearchChange) return;
+    if (debouncedQuery === lastSentQuery.current) return;
+    lastSentQuery.current = debouncedQuery;
+    onSearchChange(debouncedQuery);
+  }, [debouncedQuery, onSearchChange]);
 
   const archiveFilteredList = useMemo(
     () => projectsList.filter((p) => matchesArchiveFilter(p, archiveFilter)),
@@ -108,11 +140,12 @@ export function ProjectsList({
   const filteredProjectsList = useMemo(() => {
     if (!trimmedQuery) return archiveFilteredList;
     return archiveFilteredList.filter((p) => {
-      if (p.title.toLowerCase().includes(trimmedQuery)) return true;
+      if (normalizeProjectSearch(p.title).includes(trimmedQuery)) return true;
+      if (normalizeProjectSearch(p.projectId ?? "").includes(trimmedQuery)) return true;
       return p.collaborators.some(
         (collab) =>
-          collab.alias.toLowerCase().includes(trimmedQuery) ||
-          collab.address.toLowerCase().includes(trimmedQuery),
+          normalizeProjectSearch(collab.alias ?? "").includes(trimmedQuery) ||
+          normalizeProjectSearch(collab.address ?? "").includes(trimmedQuery),
       );
     });
   }, [archiveFilteredList, trimmedQuery]);
@@ -176,6 +209,7 @@ export function ProjectsList({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                maxLength={MAX_PROJECT_SEARCH_LENGTH}
                 placeholder="Search by project name or collaborator…"
                 aria-label="Search projects by name or collaborator"
                 className="w-full rounded-2xl bg-white/5 border border-white/10 px-5 py-3 text-sm text-ink placeholder:text-muted/50 focus:outline-none focus:border-greenBright/50 transition-colors"
