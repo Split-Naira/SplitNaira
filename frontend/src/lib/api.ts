@@ -17,6 +17,9 @@ export {
   type WithdrawUnallocatedPayload,
   type WithdrawUnallocatedResponse,
   type ListProjectsParams,
+  type TransactionHistoryPage,
+  type TransactionHistoryQuery,
+  type TransactionHistoryRecord,
   type SystemStatus,
   type SystemStatusResponse,
   type ProjectActivityItem,
@@ -37,6 +40,8 @@ import {
   type NotificationPreferences,
   type IdempotencyStats,
   type ListProjectsParams,
+  type TransactionHistoryPage,
+  type TransactionHistoryQuery,
   type PayoutAttemptMetadata,
   type PayoutRecoveryStatus,
   type SystemStatusResponse,
@@ -202,6 +207,12 @@ export async function getAllSplits(): Promise<SplitProject[]> {
 
 export async function listProjects(params?: ListProjectsParams): Promise<SplitProject[]> {
   return client.listProjects(params);
+}
+
+export async function getTransactionHistory(
+  params?: TransactionHistoryQuery,
+): Promise<TransactionHistoryPage> {
+  return client.getTransactionHistory(params);
 }
 
 export async function getClaimable(

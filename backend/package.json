@@ -30,6 +30,7 @@
     "reconcile:dry-run": "tsx src/scripts/reconcile-dry-run.ts",
     "report:pending-aging": "tsx src/scripts/pending-transaction-aging-report.ts",
     "alert:pending-payouts": "tsx src/scripts/pending-payout-alerts.ts",
+    "retention:notifications": "tsx src/scripts/notification-retention.ts",
     "seed:dev": "tsx src/scripts/seed-development.ts"
   },
   "dependencies": {
