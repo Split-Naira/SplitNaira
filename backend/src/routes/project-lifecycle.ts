@@ -1,10 +1,11 @@
 /**
  * Project lifecycle routes (#1729, #1731).
  *
- *   GET  /splits/:projectId/activity  – paginated, redacted off-chain edit history
- *   GET  /splits/:projectId/archival  – current archival status + archive/restore history
- *   POST /splits/:projectId/archive   – owner-only archive (off-chain marker)
- *   POST /splits/:projectId/restore   – owner-only restore
+ *   GET  /splits/:projectId/activity        – paginated, redacted off-chain edit history
+ *   GET  /splits/:projectId/project-history – canonical alias for /activity (same handler)
+ *   GET  /splits/:projectId/archival        – current archival status + archive/restore history
+ *   POST /splits/:projectId/archive         – owner-only archive (off-chain marker)
+ *   POST /splits/:projectId/restore         – owner-only restore
  *
  * Reads are limited to the project owner and listed collaborators. Writes are
  * limited to the on-chain owner. The requester is the verified
@@ -165,31 +166,52 @@ export function createProjectLifecycleRouter(
     return next();
   }
 
+  /**
+   * Shared handler for the activity feed. Used by both
+   * `GET /:projectId/activity` and `GET /:projectId/project-history`.
+   */
+  async function handleActivityRequest(req: Request, res: Response): Promise<Response> {
+    try {
+      const parsed = activityQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        return sendErrorResponse(res, 400, "validation_error", "Invalid query parameters.");
+      }
+      const page = await deps.listActivity(res.locals.projectId as string, parsed.data);
+      return res.status(200).json(page);
+    } catch (error) {
+      if (error instanceof InvalidActivityCursorError) {
+        return sendErrorResponse(res, 400, "invalid_cursor", "Invalid activity cursor.");
+      }
+      logger.warn("Project activity unavailable", { projectId: req.params.projectId, error });
+      return sendErrorResponse(
+        res,
+        503,
+        "activity_unavailable",
+        "Project activity history is temporarily unavailable.",
+      );
+    }
+  }
+
   router.get(
     "/:projectId/activity",
     requireStellarAddress,
     requireReadAccess,
-    async (req: Request, res: Response) => {
-      try {
-        const parsed = activityQuerySchema.safeParse(req.query);
-        if (!parsed.success) {
-          return sendErrorResponse(res, 400, "validation_error", "Invalid query parameters.");
-        }
-        const page = await deps.listActivity(res.locals.projectId as string, parsed.data);
-        return res.status(200).json(page);
-      } catch (error) {
-        if (error instanceof InvalidActivityCursorError) {
-          return sendErrorResponse(res, 400, "invalid_cursor", "Invalid activity cursor.");
-        }
-        logger.warn("Project activity unavailable", { projectId: req.params.projectId, error });
-        return sendErrorResponse(
-          res,
-          503,
-          "activity_unavailable",
-          "Project activity history is temporarily unavailable.",
-        );
-      }
-    },
+    handleActivityRequest,
+  );
+
+  /**
+   * GET /:projectId/project-history
+   *
+   * Canonical project-history read endpoint. Exposes the same keyset-paginated,
+   * redacted `ProjectEditHistory` feed as `/activity`. Both routes share
+   * identical auth, pagination, and redaction behaviour; `/project-history` is
+   * the name the original issue requested and is what external clients reference.
+   */
+  router.get(
+    "/:projectId/project-history",
+    requireStellarAddress,
+    requireReadAccess,
+    handleActivityRequest,
   );
 
   router.get(
