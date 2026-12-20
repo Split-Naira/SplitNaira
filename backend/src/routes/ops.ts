@@ -4,10 +4,19 @@ import { getDataSource } from "../services/database.js";
 import { getCacheStats } from "../services/stellar.js";
 import { getServiceHealth } from "../services/EventListenerService.js";
 import { createPayoutHistoryService } from "../services/PayoutHistoryService.js";
+import { requireOpsAccess } from "../middleware/ops-auth.js";
 
 const payoutHistory = createPayoutHistoryService();
 
 export const opsRouter = Router();
+
+/**
+ * All /ops routes require a valid x-ops-api-key header.
+ * Public liveness and readiness probes live under /health and /health/live
+ * / /health/ready — those remain unauthenticated and are suitable for
+ * load-balancer and orchestrator probes.
+ */
+opsRouter.use(requireOpsAccess);
 
 interface ReadinessComponent {
   ok: boolean;
@@ -38,6 +47,12 @@ export interface MainnetReadinessResponse {
   };
 }
 
+/**
+ * POST /ops/backfill
+ *
+ * Operator-only: triggers a manual payout-history backfill.
+ * Requires x-ops-api-key.
+ */
 opsRouter.post("/backfill", async (req, res) => {
   try {
     const { fromLedger } = req.body;
@@ -56,6 +71,12 @@ opsRouter.post("/backfill", async (req, res) => {
   }
 });
 
+/**
+ * GET /ops/status
+ *
+ * Operator-only: returns event-listener and database diagnostic state.
+ * Requires x-ops-api-key.
+ */
 opsRouter.get("/status", (_req, res) => {
   res.json({
     eventListener: getServiceHealth(),
@@ -63,6 +84,14 @@ opsRouter.get("/status", (_req, res) => {
   });
 });
 
+/**
+ * GET /ops/mainnet-readiness
+ *
+ * Operator-only: validates environment, database, cache, and production
+ * deployment secrets. Returns 503 with a component breakdown when any
+ * check fails.
+ * Requires x-ops-api-key.
+ */
 opsRouter.get("/mainnet-readiness", async (_req, res) => {
   const requestId = res.locals.requestId;
   const envDiagnostics = getEnvDiagnostics();
@@ -75,12 +104,12 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
   const cacheComponent: ReadinessComponent = {
     ok: true,
     message: "cache_available",
-    details: cacheStats
+    details: cacheStats,
   };
 
   const productionSecrets = {
     mainnetContractId: Boolean(process.env.MAINNET_CONTRACT_ID?.trim()),
-    renderBackendDeployHookUrl: Boolean(process.env.RENDER_BACKEND_DEPLOY_HOOK_URL?.trim())
+    renderBackendDeployHookUrl: Boolean(process.env.RENDER_BACKEND_DEPLOY_HOOK_URL?.trim()),
   };
 
   const isProduction = process.env.NODE_ENV === "production";
@@ -90,12 +119,19 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
     ok: productionReady,
     message: "production_config_audit",
     productionSecrets,
-    contractIdMatch: process.env.MAINNET_CONTRACT_ID && process.env.CONTRACT_ID
-      ? process.env.MAINNET_CONTRACT_ID === process.env.CONTRACT_ID
+    contractIdMatch:
+      process.env.MAINNET_CONTRACT_ID && process.env.CONTRACT_ID
+        ? process.env.MAINNET_CONTRACT_ID === process.env.CONTRACT_ID
+        : undefined,
+    databasePoolMax: process.env.DATABASE_POOL_MAX
+      ? Number(process.env.DATABASE_POOL_MAX)
       : undefined,
-    databasePoolMax: process.env.DATABASE_POOL_MAX ? Number(process.env.DATABASE_POOL_MAX) : undefined,
-    readCacheTtlMs: process.env.READ_CACHE_TTL_MS ? Number(process.env.READ_CACHE_TTL_MS) : undefined,
-    readCacheMaxEntries: process.env.READ_CACHE_MAX_ENTRIES ? Number(process.env.READ_CACHE_MAX_ENTRIES) : undefined
+    readCacheTtlMs: process.env.READ_CACHE_TTL_MS
+      ? Number(process.env.READ_CACHE_TTL_MS)
+      : undefined,
+    readCacheMaxEntries: process.env.READ_CACHE_MAX_ENTRIES
+      ? Number(process.env.READ_CACHE_MAX_ENTRIES)
+      : undefined,
   };
 
   let dbComponent: ReadinessComponent = { ok: false, message: "unknown" };
@@ -106,15 +142,15 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
     dbComponent = {
       ok: true,
       message: "database_query_ok",
-      details: { rowCount: Array.isArray(queryResult) ? queryResult.length : undefined }
+      details: { rowCount: Array.isArray(queryResult) ? queryResult.length : undefined },
     };
   } catch (error) {
     dbComponent = {
       ok: false,
       message: "database_unavailable",
       details: {
-        error: error instanceof Error ? error.message : String(error)
-      }
+        error: error instanceof Error ? error.message : String(error),
+      },
     };
   }
 
@@ -127,8 +163,8 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
       env: envComponent,
       db: dbComponent,
       cache: cacheComponent,
-      deploy: deployComponent
-    }
+      deploy: deployComponent,
+    },
   };
 
   if (!ready) {
@@ -141,7 +177,7 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
       ...response,
       error: "mainnet_readiness_failed",
       message: "Mainnet readiness validation failed. Review the component details.",
-      details: { missing }
+      details: { missing },
     });
     return;
   }

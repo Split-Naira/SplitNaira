@@ -40,6 +40,14 @@ const backendEnvSchema = z.object({
     .optional()
     .default("true"),
 
+  /**
+   * Secret key required by all /ops routes (status, mainnet-readiness,
+   * backfill). Must be set in every environment; requests to /ops without
+   * a matching x-ops-api-key header are rejected with 401.
+   * In production, omitting this variable blocks all /ops access with 503.
+   */
+  OPS_OPERATOR_API_KEY: z.string().min(1).optional(),
+
   STRICT_RESPONSE_VALIDATION: z
     .enum(["true", "false"])
     .optional()
@@ -148,6 +156,15 @@ const backendEnvSchema = z.object({
           "PAYMENTS_ADMIN_API_KEY is required in production to protect /splits/admin wallet and payment operations.",
       });
     }
+
+    if (!data.OPS_OPERATOR_API_KEY || data.OPS_OPERATOR_API_KEY.trim().length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["OPS_OPERATOR_API_KEY"],
+        message:
+          "OPS_OPERATOR_API_KEY is required in production to protect /ops diagnostic endpoints.",
+      });
+    }
   }
 });
 
@@ -224,6 +241,7 @@ export function printEnvDiagnostics(): void {
     { key: "SENTRY_ENVIRONMENT", required: false },
     { key: "PAYMENTS_ADMIN_API_KEY", required: false },
     { key: "PAYMENTS_ADMIN_WRITE_ENABLED", required: false },
+    { key: "OPS_OPERATOR_API_KEY", required: false },
     { key: "STRICT_RESPONSE_VALIDATION", required: false },
     { key: "DATABASE_URL", required: true },
     { key: "HORIZON_URL", required: true },
