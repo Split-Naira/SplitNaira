@@ -810,6 +810,52 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/splits/{projectId}/project-history",
+  summary: "Get the project's off-chain edit history (canonical alias)",
+  description:
+    "Canonical project-history read endpoint. Returns the same keyset-paginated, redacted " +
+    "`ProjectEditHistory` feed as `/splits/{projectId}/activity`. Use this path when referencing " +
+    "the project-history feed directly. Credential-like fields are replaced with `[REDACTED]`. " +
+    "Pagination is keyset-based on (createdAt DESC, id DESC); supply the `nextCursor` from the " +
+    "previous page to fetch the next one.",
+  tags: ["Splits"],
+  request: {
+    params: z.object({ projectId: exampleProjectIdParam }),
+    headers: walletHeader,
+    query: z.object({
+      cursor: z.string().optional(),
+      limit: z.coerce.number().int().min(1).max(100).default(20),
+    }),
+  },
+  responses: {
+    200: {
+      description: "History page",
+      content: {
+        "application/json": {
+          schema: z.object({
+            items: z.array(
+              z.object({
+                id: z.string(),
+                projectId: z.string(),
+                actor: z.string(),
+                action: z.string(),
+                source: z.literal("off_chain"),
+                occurredAt: z.string().datetime(),
+                summary: z.string(),
+                changes: z.record(z.string(), z.unknown()).nullable(),
+              }),
+            ),
+            nextCursor: z.string().nullable(),
+          }),
+        },
+      },
+    },
+    ...standardErrorResponses({ badRequest: true, forbidden: true, notFound: true, unavailable: true }),
+  },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/splits/{projectId}/archival",
   summary: "Get the project's archival status and history",
   description:
