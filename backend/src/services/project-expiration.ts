@@ -122,18 +122,89 @@ async function readExpirationFromHistory(
   };
 }
 
+/** Action under which a prepared (unsigned, unconfirmed) creation is stored. */
+export const CREATION_INTENT_ACTION = `intent.${CREATION_ACTION}`;
+
+/**
+ * Stores the off-chain settings requested alongside an unsigned
+ * `create_project` transaction. This is not project history: the project may
+ * never be created. `recordSplitCreated` applies the stored `expiresAt` once
+ * the event listener confirms the `project_created` event on-chain.
+ */
+export async function recordSplitCreationIntent(
+  projectId: string,
+  actor: string,
+  expiresAt?: string,
+  now = new Date(),
+): Promise<void> {
+  let normalized: string | null = null;
+  if (expiresAt) {
+    const deadline = new Date(expiresAt);
+    if (Number.isNaN(deadline.getTime())) {
+      throw expirationError(ErrorCode.INVALID_EXPIRATION, "Invalid expiration timestamp", 400);
+    }
+    if (deadline.getTime() <= now.getTime()) {
+      throw expirationError(ErrorCode.EXPIRATION_IN_PAST, "expiresAt must be in the future", 400);
+    }
+    normalized = deadline.toISOString();
+  }
+  await recordExpirationEvent(projectId, actor, CREATION_INTENT_ACTION, {
+    expiresAt: normalized,
+    preparedAt: now.toISOString(),
+  });
+}
+
+/**
+ * Returns the `expiresAt` from the newest creation intent this owner prepared
+ * for the project, if any.
+ */
+export async function findSplitCreationIntentExpiry(
+  projectId: string,
+  owner: string,
+): Promise<string | undefined> {
+  const repo = getDataSource().getRepository(ProjectEditHistory);
+  const intent = await repo.findOne({
+    where: { projectId, actor: owner, action: CREATION_INTENT_ACTION },
+    order: { createdAt: "DESC" },
+  });
+  const expiresAt = intent?.changes?.expiresAt;
+  return typeof expiresAt === "string" ? expiresAt : undefined;
+}
+
+export interface RecordSplitCreatedOptions {
+  /** When the creation was confirmed (ledger close time). Defaults to now. */
+  createdAt?: Date;
+  /** Extra confirmed details stored on the `split.created` row. */
+  details?: Record<string, unknown>;
+}
+
+/**
+ * Writes the authoritative `split.created` history row and expiration state.
+ * Only call this after the `project_created` event is confirmed on-chain.
+ * An `expiresAt` that is no longer valid at confirmation time is dropped
+ * rather than blocking the creation record.
+ */
 export async function recordSplitCreated(
   projectId: string,
   actor: string,
   expiresAt?: string,
+  options: RecordSplitCreatedOptions = {},
 ): Promise<void> {
-  const createdAt = new Date();
+  const createdAt = options.createdAt ?? new Date();
   await recordExpirationEvent(projectId, actor, CREATION_ACTION, {
+    ...options.details,
     createdAt: createdAt.toISOString(),
   });
+  let expirationApplied = false;
   if (expiresAt) {
-    await configureProjectExpiration(projectId, actor, expiresAt, createdAt);
-  } else {
+    try {
+      await configureProjectExpiration(projectId, actor, expiresAt, createdAt);
+      expirationApplied = true;
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+    }
+  }
+  if (!expirationApplied) {
     await writeExpirationState({
       projectId,
       createdAt: createdAt.toISOString(),

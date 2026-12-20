@@ -73,3 +73,35 @@ export async function recordProjectEdit(
     logger.warn("Best-effort project edit history failed", meta);
   }
 }
+
+/**
+ * Action prefix for prepared-but-unconfirmed mutations. Building an unsigned
+ * transaction proves nothing happened on-chain: the wallet may refuse to sign,
+ * the network may reject it, or it may never be submitted. Those requests are
+ * stored as `intent.<action>` rows for audit/support and are never shown as
+ * project history. The authoritative `<action>` row is written only by the
+ * event listener once the contract event is confirmed on the ledger
+ * (see project-mutation-confirmation.ts).
+ */
+export const INTENT_ACTION_PREFIX = "intent.";
+
+export function isIntentAction(action: string): boolean {
+  return action.startsWith(INTENT_ACTION_PREFIX);
+}
+
+/**
+ * Records that a mutation transaction was prepared. Best-effort by default:
+ * the audit row must never block the caller from receiving the unsigned XDR.
+ */
+export async function recordProjectMutationIntent(
+  projectId: string,
+  actor: string,
+  action: string,
+  changes: Record<string, unknown>,
+  options: RecordProjectEditOptions = {}
+): Promise<void> {
+  await recordProjectEdit(projectId, actor, `${INTENT_ACTION_PREFIX}${action}`, changes, {
+    persistence: "best-effort",
+    ...options
+  });
+}

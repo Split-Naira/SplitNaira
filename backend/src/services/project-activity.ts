@@ -123,6 +123,7 @@ function redactActor(actor: string): string {
 
 const ACTION_LABELS: Record<string, string> = {
   "split.created": "Project created",
+  "project.locked": "Project locked",
   "metadata.updated": "Metadata updated",
   "collaborators.updated": "Collaborators updated",
   "expiration.configured": "Expiration set",
@@ -148,7 +149,9 @@ export function summarizeActivity(
   if (action === "collaborators.updated" && Array.isArray(changes.collaborators)) {
     return `${label}: ${changes.collaborators.length} collaborator(s)`;
   }
-  const fields = Object.keys(changes).filter((key) => changes[key] !== REDACTED);
+  const fields = Object.keys(changes).filter(
+    (key) => key !== "onChain" && changes[key] !== REDACTED,
+  );
   return fields.length > 0 ? `${label} (${fields.join(", ")})` : label;
 }
 
@@ -187,6 +190,10 @@ export async function listProjectActivity(
     .getRepository(ProjectEditHistory)
     .createQueryBuilder("h")
     .where("h.projectId = :projectId", { projectId })
+    // Prepared-but-unconfirmed transactions and internal projection rows are
+    // not history (see project-history.ts / project-expiration.ts).
+    .andWhere("h.action NOT LIKE :intentPrefix", { intentPrefix: "intent.%" })
+    .andWhere("h.action <> :projection", { projection: "expiration.state" })
     .orderBy("h.createdAt", "DESC")
     .addOrderBy("h.id", "DESC")
     .take(limit + 1);

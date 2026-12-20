@@ -90,11 +90,11 @@ import {
 } from "../services/splits.service.js";
 import { logger } from "../services/logger.js";
 import { idempotencyMiddleware } from "../middleware/idempotency.js";
-import { recordProjectEdit } from "../services/project-history.js";
+import { recordProjectMutationIntent } from "../services/project-history.js";
 import {
   assertProjectNotExpired,
   configureProjectExpiration,
-  recordSplitCreated,
+  recordSplitCreationIntent,
 } from "../services/project-expiration.js";
 
 // Re-export all schemas, contract helpers, and services for backwards compatibility
@@ -322,7 +322,8 @@ splitsRouter.patch("/:projectId/metadata", async (req, res, next) => {
         title: parsedBody.data.title,
         projectType: parsedBody.data.projectType,
       });
-      await recordProjectEdit(parsedParams.data, parsedBody.data.owner, "update_metadata", {
+      // Intent only; history is written when metadata_updated is confirmed.
+      await recordProjectMutationIntent(parsedParams.data, parsedBody.data.owner, "metadata.updated", {
         title: parsedBody.data.title,
         projectType: parsedBody.data.projectType
       });
@@ -358,7 +359,8 @@ splitsRouter.put("/:projectId/collaborators", async (req, res, next) => {
         owner: parsedBody.data.owner,
         collaborators: parsedBody.data.collaborators,
       });
-      await recordProjectEdit(parsedParams.data, parsedBody.data.owner, "update_collaborators", {
+      // Intent only; history is written when collaborators_updated is confirmed.
+      await recordProjectMutationIntent(parsedParams.data, parsedBody.data.owner, "collaborators.updated", {
         collaborators: parsedBody.data.collaborators
       });
       return res.status(200).json(result);
@@ -400,7 +402,9 @@ splitsRouter.post("/", idempotencyMiddleware(), async (req, res, next) => {
 
     try {
       const result = await buildCreateProjectUnsignedXdr(parsed.data);
-      await recordSplitCreated(parsed.data.projectId, parsed.data.owner, parsed.data.expiresAt);
+      // Intent only: split.created is written once project_created is
+      // confirmed on-chain (EventListenerService).
+      await recordSplitCreationIntent(parsed.data.projectId, parsed.data.owner, parsed.data.expiresAt);
       // Invalidate list cache so newly created project appears immediately
       invalidateCacheByPrefix("list_projects:");
       return res.status(200).json(result);

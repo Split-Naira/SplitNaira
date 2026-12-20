@@ -18,7 +18,7 @@ import {
   simulateReadOnlyContractCall,
 } from "../services/splits.service.js";
 import { invalidateCache, invalidateCacheByPrefix } from "../services/stellar.js";
-import { recordProjectEdit } from "../services/project-history.js";
+import { recordProjectMutationIntent } from "../services/project-history.js";
 import { contractU32Schema } from "../schemas/stellar-rpc.schemas.js";
 import { decodeContractValue } from "../services/rpc-response-validation.js";
 import { deriveParticipantStatuses, type Collaborator } from "../lib/split-lifecycle.js";
@@ -227,7 +227,9 @@ export class SplitsController {
       const projectId = projectIdParamSchema.parse(req.params.projectId);
       const body = lockProjectSchema.parse(req.body);
       const result = await buildLockProjectUnsignedXdr({ projectId, owner: body.owner });
-      await recordProjectEdit(projectId, body.owner, "lock", { locked: true });
+      // Intent only: the lock is recorded in project history once the
+      // project_locked event is confirmed on-chain.
+      await recordProjectMutationIntent(projectId, body.owner, "project.locked", { locked: true });
       return res.status(200).json(result);
     } catch (error) {
       return next(error);
