@@ -1556,17 +1556,22 @@
     },
     "/ops/backfill": {
       "post": {
-        "description": "Backfills missed ledger events starting from a given ledger sequence.",
+        "description": "Backfills missed ledger events starting from a bounded ledger sequence. Requires a wallet JWT whose address is granted the `ops:backfill` operator permission.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "properties": {
                   "fromLedger": {
-                    "description": "Starting ledger sequence number",
+                    "description": "Starting ledger sequence number within the configured lookback window",
+                    "minimum": 1,
                     "type": "integer"
                   }
                 },
+                "required": [
+                  "fromLedger"
+                ],
                 "type": "object"
               }
             }
@@ -1583,6 +1588,61 @@
             },
             "description": "Backfill outcome"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "FORBIDDEN",
+                  "message": "You do not have permission to perform this action.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Access denied"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "RATE_LIMIT_EXCEEDED",
+                  "message": "Too many requests. Please retry after the rate limit window.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -1597,8 +1657,28 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "SERVICE_UNAVAILABLE",
+                  "message": "The service is temporarily unavailable. Please try again shortly.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Service temporarily unavailable"
           }
         },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "summary": "Trigger event history backfill",
         "tags": [
           "Operations"
@@ -1702,6 +1782,7 @@
             "name": "search",
             "required": false,
             "schema": {
+              "maxLength": 200,
               "type": "string"
             }
           },
@@ -1710,6 +1791,7 @@
             "name": "type",
             "required": false,
             "schema": {
+              "maxLength": 32,
               "type": "string"
             }
           },
@@ -4742,6 +4824,166 @@
         ]
       }
     },
+    "/splits/{projectId}/public-summary": {
+      "get": {
+        "description": "Returns an allowlisted share-page summary only for locked projects. Collaborator aliases and allocation basis points are included; wallet addresses, balances, payout history, and private metadata are omitted.",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "projectId",
+            "required": true,
+            "schema": {
+              "description": "Project ID",
+              "example": "afrobeats_001",
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "collaborators": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "alias": {
+                            "maxLength": 100,
+                            "type": "string"
+                          },
+                          "basisPoints": {
+                            "maximum": 10000,
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "alias",
+                          "basisPoints"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "locked": {
+                      "enum": [
+                        true
+                      ],
+                      "type": "boolean"
+                    },
+                    "projectId": {
+                      "maxLength": 32,
+                      "minLength": 1,
+                      "pattern": "^[a-zA-Z0-9_]+$",
+                      "type": "string"
+                    },
+                    "projectType": {
+                      "maxLength": 32,
+                      "type": "string"
+                    },
+                    "title": {
+                      "maxLength": 128,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "projectId",
+                    "title",
+                    "projectType",
+                    "locked",
+                    "collaborators"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Allowlisted public project summary"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "RATE_LIMIT_EXCEEDED",
+                  "message": "Too many requests. Please retry after the rate limit window.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BAD_GATEWAY",
+                  "message": "The Stellar network RPC call failed. Please retry.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Upstream RPC or contract error"
+          }
+        },
+        "summary": "Get a privacy-safe public project summary",
+        "tags": [
+          "Splits"
+        ]
+      }
+    },
     "/splits/{projectId}/restore": {
       "post": {
         "parameters": [
@@ -4840,6 +5082,308 @@
         "summary": "Restore an archived project (owner only)",
         "tags": [
           "Splits"
+        ]
+      }
+    },
+    "/transactions/creator-analytics": {
+      "get": {
+        "description": "Requires a JWT minted after signed wallet challenge verification. Project ownership is derived from on-chain state. Aggregates are bounded to 366 days, 366 buckets, and 500 owned projects, use exact PostgreSQL NUMERIC sums, and remain separated by token and payout status. Pending and failed totals are reported separately; time buckets include completed payouts only.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "projectId",
+            "required": false,
+            "schema": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z0-9_]+$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "startDate",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": true,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "endDate",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": true,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "bucket",
+            "required": false,
+            "schema": {
+              "default": "day",
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "token",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "bucket": {
+                      "enum": [
+                        "day",
+                        "week",
+                        "month"
+                      ],
+                      "type": "string"
+                    },
+                    "completedPayoutsByBucket": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "amount": {
+                            "type": "string"
+                          },
+                          "bucketStart": {
+                            "format": "date-time",
+                            "type": "string"
+                          },
+                          "count": {
+                            "type": "string"
+                          },
+                          "token": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "bucketStart",
+                          "token",
+                          "amount",
+                          "count"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "projectCount": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "range": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "endDate": {
+                          "type": "integer"
+                        },
+                        "startDate": {
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "startDate",
+                        "endDate"
+                      ],
+                      "type": "object"
+                    },
+                    "totalsByProject": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "amount": {
+                            "type": "string"
+                          },
+                          "count": {
+                            "type": "string"
+                          },
+                          "projectId": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "pending",
+                              "completed",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
+                          "token": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "projectId",
+                          "token",
+                          "status",
+                          "amount",
+                          "count"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "totalsByToken": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "amount": {
+                            "type": "string"
+                          },
+                          "count": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "pending",
+                              "completed",
+                              "failed"
+                            ],
+                            "type": "string"
+                          },
+                          "token": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "token",
+                          "status",
+                          "amount",
+                          "count"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "range",
+                    "bucket",
+                    "totalsByToken",
+                    "totalsByProject",
+                    "completedPayoutsByBucket",
+                    "projectCount"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Token-aware creator payout aggregates"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "UNAUTHORIZED",
+                  "message": "Missing or invalid bearer token / admin API key.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "NOT_FOUND",
+                  "message": "Project afrobeats_001 does not exist.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "RATE_LIMIT_EXCEEDED",
+                  "message": "Too many requests. Please retry after the rate limit window.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "INTERNAL_ERROR",
+                  "message": "An unexpected error occurred. Please try again later.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Internal server error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": "BAD_GATEWAY",
+                  "message": "The Stellar network RPC call failed. Please retry.",
+                  "requestId": "b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Upstream RPC or contract error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get verified creator payout analytics",
+        "tags": [
+          "Transactions"
         ]
       }
     },

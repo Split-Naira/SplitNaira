@@ -35,7 +35,7 @@ The following privileged routes are wrapped with strict response validation:
 | `/splits/admin/withdraw-unallocated` | `POST` | `AdminUnsignedXdrResponseSchema` | Builds unsigned XDR with audit metadata to recover funds. |
 | `/ops/status` | `GET` | `OpsStatusResponseSchema` | Returns EventListener health, lag, and DB status. |
 | `/ops/mainnet-readiness` | `GET` | `MainnetReadinessResponseSchema` | Evaluates environment, DB, cache, and secrets readiness. |
-| `/ops/backfill` | `POST` | `OpsBackfillResponseSchema` | Returns status of ledger event backfill operation. |
+| `/ops/backfill` | `POST` | `OpsBackfillResponseSchema` | Returns status of ledger event backfill. Requires a wallet JWT with the `ops:backfill` operator permission and a bounded `fromLedger`. |
 
 ### Collaboration response contracts (Issue #1618)
 

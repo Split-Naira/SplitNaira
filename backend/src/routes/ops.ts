@@ -5,12 +5,23 @@ import { getCacheStats } from "../services/stellar.js";
 import { getLedgerLag, getServiceHealth } from "../services/EventListenerService.js";
 import { createPayoutHistoryService } from "../services/PayoutHistoryService.js";
 import { withResponseValidation } from "../middleware/validateResponse.js";
+import { authJwtMiddleware } from "../middleware/auth-jwt.js";
+import { requireOperatorPermission } from "../middleware/operator-auth.js";
+import { adminLimiter } from "../middleware/rate-limit.js";
+import { sendErrorResponse } from "../middleware/error.js";
 import {
   OpsStatusResponseSchema,
   OpsBackfillResponseSchema,
   MainnetReadinessResponseSchema,
 } from "../schemas/admin.schemas.js";
 import { getIdempotencyConflictsTotal, getIdempotencyReplaysTotal } from "../services/metrics.js";
+import {
+  auditBackfillRejectionsMiddleware,
+  OpsBackfillRequestSchema,
+  recordOpsBackfillAudit,
+  validateBackfillRange,
+} from "../services/ops-backfill.js";
+import { logger } from "../services/logger.js";
 
 const payoutHistory = createPayoutHistoryService();
 
@@ -47,10 +58,56 @@ export interface MainnetReadinessResponse {
 
 opsRouter.post(
   "/backfill",
+  auditBackfillRejectionsMiddleware,
+  adminLimiter,
+  authJwtMiddleware,
+  requireOperatorPermission("ops:backfill"),
   withResponseValidation(OpsBackfillResponseSchema, async (req, res) => {
-    try {
-      const { fromLedger } = req.body;
+    const parsedBody = OpsBackfillRequestSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.locals.opsBackfillAuditReason = "invalid_request_body";
+      const flattened = parsedBody.error.flatten();
+      sendErrorResponse(res, 400, "validation_error", "Invalid request payload.", {
+        fieldErrors: flattened.fieldErrors,
+        formErrors: flattened.formErrors,
+      });
+      return;
+    }
 
+    const { fromLedger } = parsedBody.data;
+    const ledgerLag = getLedgerLag() as
+      | { latestLedger?: number | null; lastProcessedLedger?: number | null }
+      | null
+      | undefined;
+    const latestLedger =
+      ledgerLag && typeof ledgerLag === "object"
+        ? ledgerLag.latestLedger ?? ledgerLag.lastProcessedLedger ?? null
+        : null;
+    const range = validateBackfillRange(fromLedger, latestLedger);
+    if (!range.ok) {
+      res.locals.opsBackfillAuditReason = range.error;
+      sendErrorResponse(res, range.status, range.error, range.message, range.details);
+      return;
+    }
+
+    const audited = await recordOpsBackfillAudit(req, res, {
+      outcome: "accepted",
+      fromLedger,
+      reason: "authorized",
+      statusCode: 200,
+    });
+    res.locals.opsBackfillAudited = true;
+    if (!audited) {
+      sendErrorResponse(
+        res,
+        503,
+        "audit_unavailable",
+        "Unable to persist the backfill audit record; backfill was not started.",
+      );
+      return;
+    }
+
+    try {
       await payoutHistory.backfill(fromLedger);
 
       res.json({
@@ -58,10 +115,17 @@ opsRouter.post(
         message: "Backfill completed",
       });
     } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error instanceof Error ? error.message : String(error),
+      logger.error("Ops backfill failed", {
+        requestId: res.locals.requestId,
+        errorName: error instanceof Error ? error.name : "unknown",
       });
+      await recordOpsBackfillAudit(req, res, {
+        outcome: "failure",
+        fromLedger,
+        reason: "backfill_execution_failed",
+        statusCode: 500,
+      });
+      sendErrorResponse(res, 500, "backfill_failed", "Backfill failed.", {}, { success: false });
     }
   })
 );
