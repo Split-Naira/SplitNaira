@@ -236,8 +236,26 @@ describe("Route Integration Tests", () => {
   });
 
   describe("GET /ops/mainnet-readiness", () => {
-    it("should return 200 and ready status when dependencies are ok", async () => {
+    const OPS_KEY = "test-ops-key";
+
+    beforeEach(() => {
+      process.env.OPS_OPERATOR_API_KEY = OPS_KEY;
+    });
+
+    afterEach(() => {
+      delete process.env.OPS_OPERATOR_API_KEY;
+    });
+
+    it("should return 401 when no x-ops-api-key header is provided", async () => {
       const res = await request(app).get("/ops/mainnet-readiness");
+      expect(res.status).toBe(401);
+      expect(res.body.error).toBe("ops_auth_required");
+    });
+
+    it("should return 200 and ready status when operator key is valid", async () => {
+      const res = await request(app)
+        .get("/ops/mainnet-readiness")
+        .set("x-ops-api-key", OPS_KEY);
       expect(res.status).toBe(200);
       expect(res.body.status).toBe("ready");
       expect(res.body.components.env.ok).toBe(true);
@@ -260,7 +278,9 @@ describe("Route Integration Tests", () => {
       delete process.env.RENDER_BACKEND_DEPLOY_HOOK_URL;
 
       try {
-        const res = await request(app).get("/ops/mainnet-readiness");
+        const res = await request(app)
+          .get("/ops/mainnet-readiness")
+          .set("x-ops-api-key", OPS_KEY);
         expect(res.status).toBe(503);
         expect(res.body.status).toBe("not_ready");
         expect(res.body.components.deploy.productionSecrets.mainnetContractId).toBe(false);

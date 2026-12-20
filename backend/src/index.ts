@@ -167,6 +167,7 @@ app.use("/transactions/recovery", writeLimiter);
 app.use("/notifications", readLimiter);
 app.use("/api/ledger", readLimiter);
 app.use("/events", sseConnectionLimiter);
+app.use("/ops", adminLimiter);
 
 app.get("/", (_req, res) => {
   res.json({ name: "SplitNaira API", status: "ok", version: "0.1.0" });
