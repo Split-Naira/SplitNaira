@@ -36,6 +36,7 @@ export {
 import {
   ApiClient,
   type AccountProfile,
+  type ClaimableInfo,
   type NotificationPreference,
   type NotificationPreferences,
   type IdempotencyStats,
@@ -142,6 +143,23 @@ export async function buildDepositXdr(
   return client.buildDepositXdr(projectId, from, amount);
 }
 
+/**
+ * Builds the unsigned XDR for a collaborator's self-service `claim` (#1847).
+ * `claimer` must always be the connected wallet's own address — never accept
+ * a caller-supplied address as proof of ownership here.
+ */
+export async function buildClaimXdr(
+  projectId: string,
+  claimer: string,
+): Promise<{ xdr: string; metadata: { networkPassphrase: string; contractId: string; operation?: string } }> {
+  return client.buildClaimXdr(projectId, claimer);
+}
+
+/** Reads a token's verified decimal precision (#1851). */
+export async function getTokenDecimals(token: string): Promise<number> {
+  return client.getTokenDecimals(token);
+}
+
 export async function buildUpdateMetadataXdr(
   projectId: string,
   owner: string,
@@ -215,10 +233,7 @@ export async function getTransactionHistory(
   return client.getTransactionHistory(params);
 }
 
-export async function getClaimable(
-  projectId: string,
-  address: string,
-): Promise<{ claimed: string | number; claimable?: string | number; distributionRound?: number }> {
+export async function getClaimable(projectId: string, address: string): Promise<ClaimableInfo> {
   return client.getClaimable(projectId, address);
 }
 

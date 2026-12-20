@@ -49,6 +49,10 @@ interface ManageSplitViewProps {
   setShowDistributeModal: (val: boolean) => void;
   /** Opens the deposit modal. The entry point was lost in an earlier refactor (restored in #1266). */
   setShowDepositModal?: (val: boolean) => void;
+  /** True when the connected wallet is itself a listed collaborator (#1847). */
+  isCollaborator?: boolean;
+  onClaim?: () => void;
+  isClaiming?: boolean;
   adminStatus: AdminStatusState | null;
   receipt: TransactionReceipt | null;
   // Null for an unsupported network (#1114); the history row falls back to an
@@ -84,6 +88,9 @@ export function ManageSplitView({
   isProjectStale,
   setShowDistributeModal,
   setShowDepositModal,
+  isCollaborator = false,
+  onClaim,
+  isClaiming = false,
   adminStatus,
   receipt,
   getExplorerUrl,
@@ -387,6 +394,22 @@ export function ManageSplitView({
               >
                 Trigger Distribution
               </button>
+              {onClaim && isCollaborator && !mutationsBlocked && (
+                <button
+                  type="button"
+                  onClick={onClaim}
+                  disabled={
+                    Number(fetchedProject.balance) <= 0 ||
+                    !wallet.connected ||
+                    sorobanSplitFlowBusy ||
+                    mutationsBlocked
+                  }
+                  aria-busy={isClaiming}
+                  className="premium-button w-full rounded-2xl border border-greenBright/40 bg-greenBright/10 py-6 text-xs font-black uppercase tracking-[0.3em] text-greenBright shadow-xl disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  {isClaiming ? "Claiming…" : "Claim My Share"}
+                </button>
+              )}
               {mutationsBlocked && (
                 <p className="text-center text-[10px] font-bold uppercase tracking-widest text-amber-300">
                   {isArchived
@@ -411,7 +434,11 @@ export function ManageSplitView({
                   No funds available to distribute
                 </p>
               )}
-              {receipt && (receipt.action === "distribute" || receipt.action === "lock" || receipt.action === "deposit") && (
+              {receipt &&
+                (receipt.action === "distribute" ||
+                  receipt.action === "lock" ||
+                  receipt.action === "deposit" ||
+                  receipt.action === "claim") && (
                 <TransactionReceiptView
                   receipt={receipt}
                   network={wallet.network ?? null}

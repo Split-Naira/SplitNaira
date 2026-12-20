@@ -20,7 +20,11 @@ import {
   acceptInvitationByTokenJti,
   cancelInvitation,
   getInvitationById,
+  getInvitationByTokenJti,
 } from "../services/collaboration/invitation-registry.js";
+import { getDataSource } from "../services/database.js";
+import { User } from "../entities/User.js";
+import { IsNull } from "typeorm";
 import {
   getProjectOwner,
   setProjectOwner,
@@ -209,10 +213,36 @@ collaborationRouter.post(
 
 collaborationRouter.post(
   "/invitations/accept",
-  withResponseValidation(InvitationResponseSchema, (req: Request, res: Response, next: NextFunction) => {
+  // Accepting must be tied to a verified requester address (#1852); the
+  // previous version accepted on behalf of anyone who merely knew the
+  // tokenJti, with no binding to the invited wallet at all.
+  requireStellarAddress,
+  withResponseValidation(InvitationResponseSchema, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = z.object({ tokenJti: z.string().min(1) }).parse(req.body);
+      const acceptorAddress = res.locals.requesterAddress as string;
+
+      const existing = getInvitationByTokenJti(body.tokenJti);
+      if (existing) {
+        // Wrong-wallet / wrong-email guard: when the invited email already
+        // has an account, only that account's own wallet may accept.
+        const invitedAccount = await getDataSource()
+          .getRepository(User)
+          .findOne({ where: { email: existing.email, deletedAt: IsNull() } });
+        if (invitedAccount && invitedAccount.walletAddress !== acceptorAddress) {
+          return sendErrorResponse(
+            res,
+            403,
+            "invitation_wallet_mismatch",
+            "This invitation belongs to a different wallet.",
+          );
+        }
+      }
+
       const record = acceptInvitationByTokenJti(body.tokenJti);
+      // Membership itself is applied through the project owner's on-chain
+      // `update_collaborators` transaction, not by this endpoint, so it
+      // stays pending until that transaction is confirmed on the ledger.
       return res.status(200).json({ invitation: record });
     } catch (error) {
       const err = error as { code?: string; status?: number; message?: string };

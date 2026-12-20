@@ -77,9 +77,12 @@ export interface ProjectHistoryResponse {
 }
 
 export interface ClaimableInfo {
+  /** Cumulative amount this collaborator has claimed, across all rounds. Never label this "claimable" (#1848). */
   claimed: string | number;
-  claimable?: string | number;
-  distributionRound?: number;
+  /** Push-based `distribute` rounds only; `claim` payouts don't advance this counter. */
+  distributionRound: number;
+  /** Most recent single `claim` payout amount, if any. */
+  lastClaimAmount: string | number;
 }
 
 export interface TokenAllowlistState {
@@ -921,10 +924,54 @@ export class ApiClient {
     projectId: string,
     address: string,
   ): Promise<ClaimableInfo> {
-    return this.requestJson<ClaimableInfo>(
+    // The backend wraps the contract's `get_claimable` struct under a
+    // `claimable` key, in the contract's own snake_case (#1848): flatten it
+    // here so every caller sees one typed, camelCased shape.
+    const body = await this.requestJson<{
+      claimable?: {
+        claimed?: string | number;
+        distribution_round?: number;
+        last_claim_amount?: string | number;
+      };
+    }>(
       `/splits/${encodeURIComponent(projectId)}/claimable/${encodeURIComponent(address)}`,
       "Failed to fetch claimable info",
     );
+    const claimable = body?.claimable ?? {};
+    return {
+      claimed: claimable.claimed ?? 0,
+      distributionRound: claimable.distribution_round ?? 0,
+      lastClaimAmount: claimable.last_claim_amount ?? 0,
+    };
+  }
+
+  /** Builds the unsigned XDR for the collaborator's own self-service `claim` (#1847). */
+  async buildClaimXdr(
+    projectId: string,
+    claimer: string,
+  ): Promise<BuildSplitResponse> {
+    return this.requestJson<BuildSplitResponse>(
+      `/splits/${encodeURIComponent(projectId)}/claim`,
+      "Failed to build claim transaction",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claimer }),
+      },
+    );
+  }
+
+  /**
+   * Reads a token contract's decimal precision straight from its own
+   * `decimals()` interface call (#1851) — never inferred from a symbol or
+   * typed input. Throws (never defaults) when the read fails.
+   */
+  async getTokenDecimals(token: string): Promise<number> {
+    const body = await this.requestJson<{ token: string; decimals: number }>(
+      `/splits/token-metadata/${encodeURIComponent(token)}`,
+      "Failed to read token precision",
+    );
+    return body.decimals;
   }
 
   async getProjectHistory(

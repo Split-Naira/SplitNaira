@@ -7,7 +7,9 @@ import type { SplitProject } from "@/lib/stellar";
 
 export interface ProjectCardProps {
   project: SplitProject;
-  userEarnings?: string;
+  /** Cumulative claimed amount for this project. `null` means the read
+   * failed and the value is unknown — never render that as a zero (#1848). */
+  userEarnings?: string | null;
   onDistribute?: () => void;
   onSelect?: () => void;
   isSelected?: boolean;
@@ -30,7 +32,10 @@ export function ProjectCard({
   isSelected,
   distributionPaused = false,
 }: ProjectCardProps) {
-  const Compact = Boolean(userEarnings);
+  // `userEarnings` is only ever passed by the compact dashboard list; an
+  // unknown read (`null`) still belongs to that list, so check presence of
+  // the prop rather than truthiness of its value.
+  const Compact = userEarnings !== undefined;
   const pausedNoteId = useId();
 
   const outerClass = Compact
@@ -77,11 +82,19 @@ export function ProjectCard({
             <p className={clsx(Compact ? "text-xl font-display" : "text-xl font-display text-greenBright")}>
               {Number(project.balance).toLocaleString()}
             </p>
-            {Compact && <p className="text-[10px] font-mono text-muted">{userEarnings ? `+${Number(userEarnings).toLocaleString()}` : ""}</p>}
+            {Compact && (
+              <p className="text-[10px] font-mono text-muted">
+                {userEarnings === null
+                  ? "Unknown"
+                  : userEarnings
+                    ? `+${Number(userEarnings).toLocaleString()}`
+                    : ""}
+              </p>
+            )}
           </div>
 
           <div className="text-right">
-            <p className="text-[10px] uppercase text-muted">{Compact ? "Earnings" : "Available"}</p>
+            <p className="text-[10px] uppercase text-muted">{Compact ? "Claimed" : "Available"}</p>
             <p className="text-[10px] text-muted">{project.collaborators.length} collaborator{project.collaborators.length !== 1 ? "s" : ""}</p>
           </div>
         </div>

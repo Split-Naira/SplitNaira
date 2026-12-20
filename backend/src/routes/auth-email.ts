@@ -10,6 +10,7 @@ import {
 import {
   acceptInvitationByTokenJti,
   cancelInvitation,
+  getInvitationByTokenJti,
   listPendingInvitations,
   registerInvitation,
 } from "../services/collaboration/invitation-registry.js";
@@ -19,6 +20,7 @@ import { getMaxSessionVersionForEmail, revokeSessionsForEmail } from "../service
 import { verificationResendCooldown } from "../services/verification-resend-cooldown.js";
 import { logAuthEvent } from "../services/auth-events.js";
 import { sendErrorResponse } from "../middleware/error.js";
+import { authJwtMiddleware, requireVerifiedWallet } from "../middleware/auth-jwt.js";
 import {
   consumeEmailVerificationToken,
   hashEmailVerificationToken,
@@ -288,34 +290,97 @@ authEmailRouter.post("/invitations", async (req: Request, res: Response, next: N
   }
 });
 
-authEmailRouter.post("/invitations/accept", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const { token } = invitationAcceptSchema.parse(req.body);
-    const payload = verifyEmailFlowToken(token, "invitation");
-    if (!payload) {
-      return sendInvalidToken(res);
-    }
-
-    // Issue #1299 – reject cancelled invitations
-    const tokenJti = createHash("sha256").update(token).digest("hex").slice(0, 32);
+/**
+ * Accept a collaborator invitation (#1852).
+ *
+ * Acceptance must be verified against the invited wallet, not just a
+ * possessed email-flow token: a token can be forwarded or intercepted, so it
+ * proves control of the invitation link, not control of the invited
+ * account's wallet. A verified wallet-challenge session (`authJwtMiddleware`
+ * + the inline `walletVerified` check below) is required, and the connected
+ * wallet is cross-checked against the invited email's own account — a
+ * different wallet accepting on behalf of the invited email is rejected
+ * rather than silently granted access.
+ *
+ * Applying the resulting project membership is itself an owner-signed,
+ * on-chain `update_collaborators` operation (see
+ * services/splits.service.ts); this endpoint cannot complete that on the
+ * invited collaborator's behalf, so it reports the membership as pending
+ * on-chain confirmation rather than claiming it is already applied.
+ */
+authEmailRouter.post(
+  "/invitations/accept",
+  authJwtMiddleware,
+  async (req: Request, res: Response, next: NextFunction) => {
     try {
-      acceptInvitationByTokenJti(tokenJti);
-    } catch (err: unknown) {
-      const e = err as { code?: string; status?: number; message?: string };
-      if (e.code === "invitation_cancelled") {
-        return sendErrorResponse(res, 410, "invitation_cancelled", "This invitation was cancelled by the sender.");
+      if (req.user?.walletVerified !== true) {
+        return res.status(401).json({
+          error: "unauthorized",
+          code: "WALLET_VERIFICATION_REQUIRED",
+          message: "Sign in with a verified wallet challenge to accept an invitation.",
+          requestId: res.locals.requestId,
+          details: {},
+        });
       }
-      // invitation_not_tracked: legacy tokens without registry entry still OK
-      if (e.code && e.code !== "invitation_not_tracked") {
-        return sendErrorResponse(res, e.status ?? 400, e.code, e.message ?? "The invitation could not be accepted.");
-      }
-    }
+      const acceptorWallet = req.user.walletAddress;
 
-    return res.status(200).json({ success: true, email: payload.email });
-  } catch (error) {
-    return next(error);
-  }
-});
+      const { token } = invitationAcceptSchema.parse(req.body);
+      const payload = verifyEmailFlowToken(token, "invitation");
+      if (!payload) {
+        return sendInvalidToken(res);
+      }
+
+      const tokenJti = createHash("sha256").update(token).digest("hex").slice(0, 32);
+
+      // Wrong-wallet / wrong-email guard: when the invited email already
+      // belongs to an account, only that account's own verified wallet may
+      // accept. An invitation for an email with no account yet has nothing
+      // to bind against here, so it falls through to the registry check.
+      const invitedAccount = await getDataSource()
+        .getRepository(User)
+        .findOne({ where: { email: payload.email, deletedAt: IsNull() } });
+      if (invitedAccount && invitedAccount.walletAddress !== acceptorWallet) {
+        logAuthEvent(res, "invitation_accepted", "failure", { email: payload.email, reason: "WALLET_MISMATCH" });
+        return sendErrorResponse(
+          res,
+          403,
+          "invitation_wallet_mismatch",
+          "This invitation belongs to a different wallet.",
+        );
+      }
+
+      // Issue #1299 – reject cancelled invitations; also rejects expired ones.
+      const record = getInvitationByTokenJti(tokenJti);
+      try {
+        acceptInvitationByTokenJti(tokenJti);
+      } catch (err: unknown) {
+        const e = err as { code?: string; status?: number; message?: string };
+        if (e.code === "invitation_cancelled") {
+          return sendErrorResponse(res, 410, "invitation_cancelled", "This invitation was cancelled by the sender.");
+        }
+        // invitation_not_tracked: legacy tokens without registry entry still OK
+        if (e.code && e.code !== "invitation_not_tracked") {
+          return sendErrorResponse(res, e.status ?? 400, e.code, e.message ?? "The invitation could not be accepted.");
+        }
+      }
+
+      logAuthEvent(res, "invitation_accepted", "success", { email: payload.email });
+
+      // Membership itself is applied through the project owner's on-chain
+      // `update_collaborators` transaction, not by this endpoint, so it stays
+      // pending until that transaction is confirmed on the ledger.
+      return res.status(200).json({
+        success: true,
+        email: payload.email,
+        walletAddress: acceptorWallet,
+        projectId: record?.projectId ?? null,
+        membershipStatus: "pending_onchain_confirmation",
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
+);
 
 /**
  * List the invitations still awaiting a response, so an owner can find the one

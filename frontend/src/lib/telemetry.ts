@@ -20,6 +20,7 @@ export type SplitLifecycleAction =
   | "deposit"
   | "distribute"
   | "lock"
+  | "claim"
   | "update_metadata"
   | "update_collaborators";
 

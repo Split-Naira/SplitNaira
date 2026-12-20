@@ -243,3 +243,12 @@ export const claimableInfoSchema = z.looseObject({
   distribution_round: contractU32Schema,
   last_claim_amount: stroopAmountSchema,
 });
+
+/**
+ * A SEP-41 token contract's `decimals()` return value (#1851).
+ *
+ * Never inferred or defaulted — only ever the verified result of calling the
+ * token's own interface. u32 per the Soroban token interface, but a decimal
+ * count outside 0-255 wouldn't be plausible for any real token.
+ */
+export const tokenDecimalsSchema = z.number().int().min(0).max(255);

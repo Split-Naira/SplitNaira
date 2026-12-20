@@ -29,7 +29,8 @@ export type AuthEventName =
   | "email_change_requested"
   | "email_change_confirmed"
   | "wallet_challenge_issued"
-  | "wallet_signature_verified";
+  | "wallet_signature_verified"
+  | "invitation_accepted";
 
 export type AuthEventOutcome = "success" | "failure";
 
