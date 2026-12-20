@@ -32,6 +32,7 @@ This runbook describes the end-to-end release/upgrade path for the `contracts/` 
    - `npm run generate:contract-interface`
    - `npm run generate:contract-types`
    - Review the JSON and generated TypeScript diffs before release sign-off.
+<!-- NOTE: The steps above and the steps below appear to be two versions of the same build procedure. They disagree on the target (wasm32-unknown-unknown vs wasm32v1-none), and the artifact path in both points to wasm32v1-none. The wasm32v1-none steps match the deploy command in section 5, so consider consolidating into one list. -->
 1. `rustup target add wasm32v1-none` (one-time)
 2. `cargo build --release --target wasm32v1-none`
 3. `wasm-bindgen` is not required for Soroban contracts.
@@ -94,7 +95,7 @@ Alternatively, trigger the smoke test via GitHub Actions without checking out lo
 
 ## 7. Upgrade process
 
-Before starting an upgrade, complete the ADR for the upgrade: [docs/adr/0001-contract-upgrade-decision-record.md](../adr/0001-contract-upgrade-decision-record.md). The ADR must cover compatibility, storage migration, event schema impact, test evidence, and rollback plan before the release sign-off checklist is approved.
+Before starting an upgrade, review the [Contract Storage Layout and Migrations](./contract-storage-layout-and-migrations.md) guide and complete the ADR for the upgrade: [docs/adr/0001-contract-upgrade-decision-record.md](../adr/0001-contract-upgrade-decision-record.md). The ADR must cover compatibility, storage migration, event schema impact, test evidence, and rollback plan before the release sign-off checklist is approved.
 
 1. New release path:
    - Build new WASM as above.

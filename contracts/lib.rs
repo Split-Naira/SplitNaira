@@ -1,7 +1,8 @@
-﻿#![no_std]
+#![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, panic_with_error, token, Address, Env, Map, String, Symbol, Vec,
+    contract, contractimpl, contracttype, panic_with_error, token, Address, Env, Map, String,
+    Symbol, Vec,
 };
 
 /// Number of project IDs stored per bucket to avoid loading the entire index
@@ -9,37 +10,72 @@ use soroban_sdk::{
 const MAX_TITLE_LEN: u32 = 200;
 const MAX_ALIAS_LEN: u32 = 100;
 const PROJECT_ID_BUCKET_SIZE: u32 = 100;
+/// Larger `limit` values are clamped to this for every project list call.
+/// Matches the largest page the backend API accepts.
+const MAX_PROJECT_PAGE_SIZE: u32 = 200;
 
 mod errors;
 mod events;
 use events::{
-    Publishable,
-    MaxCollaboratorsUpdated,
-    CollaboratorsUpdated,
-    DepositReceived,
-    DistributionComplete,
-    DistributionsPaused,
-    DistributionsUnpaused,
-    MetadataUpdated,
-    OwnershipTransferred,
-    PaymentSent,
-    ProjectCreated,
-    ProjectLocked,
-    CollaboratorClaimed,
-    TokenAllowed,
-    TokenDisallowed,
+    AccountingDiscrepancy, AdminChanged, CollaboratorClaimed, CollaboratorsUpdated,
+    DepositReceived, DistributionComplete, DistributionsPaused, DistributionsUnpaused,
+    MaxCollaboratorsUpdated, MetadataUpdated, OwnershipTransferred, PaymentSent, ProjectCreated,
+    ProjectLocked, Publishable, SplitsUpdatedWithPendingBalance, TokenAllowed, TokenDisallowed,
     UnallocatedWithdrawn,
-    SplitsUpdatedWithPendingBalance,
-    AccountingDiscrepancy,
 };
 #[cfg(test)]
-mod tests;
+mod accounted_balance_overflow_tests;
+#[cfg(test)]
+mod address_validation_tests;
+#[cfg(test)]
+mod admin_handover_tests;
+#[cfg(test)]
+mod admin_token_authorization_tests;
+#[cfg(test)]
+mod authorization_coverage_tests;
+#[cfg(test)]
+mod authorization_tests;
+#[cfg(test)]
+mod bps_conservation_property_tests;
+#[cfg(test)]
+mod budget_regression_tests;
+#[cfg(test)]
+mod cost_benchmark_tests;
+#[cfg(test)]
+mod deposit_boundary_tests;
+#[cfg(test)]
+mod deposit_property_tests;
+#[cfg(test)]
+mod distribution_rollback_tests;
+#[cfg(test)]
+mod duplicate_claim_tests;
+#[cfg(test)]
+mod duplicate_collaborator_tests;
+#[cfg(test)]
+mod event_completeness_tests;
+#[cfg(test)]
+mod failure_invariant_tests;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
+mod lifecycle_integration_tests;
+#[cfg(test)]
+mod metadata_alias_boundary_tests;
+#[cfg(test)]
+mod ownership_transfer_edge_tests;
+#[cfg(test)]
+mod pagination_boundary_tests;
+mod pause_claim_tests;
+#[cfg(test)]
+mod pause_state_transition_tests;
+#[cfg(test)]
+mod prior_state_fixture_tests;
+#[cfg(test)]
 mod reliability_tests;
 #[cfg(test)]
-mod authorization_tests;
+mod tests;
+#[cfg(test)]
+mod ttl_renewal_tests;
 
 use errors::SplitError;
 
@@ -161,6 +197,13 @@ pub enum DataKey {
     /// Admin-configurable per-project collaborator cap.
     /// When unset, the contract falls back to `DEFAULT_MAX_COLLABORATORS`.
     MaxCollaborators,
+    /// Monotonic per-project "claim epoch" counter. Bumped whenever new funds
+    /// become claimable (a `deposit`) or the pending balance is settled by a
+    /// push `distribute`. Used to enforce one claim per collaborator per epoch.
+    ClaimEpoch(Symbol),
+    /// The `ClaimEpoch` value a collaborator last successfully claimed at.
+    /// Presence indicates the collaborator has claimed within the current epoch.
+    LastClaimEpoch(Symbol, Address),
 }
 
 /// Returned by `get_claimable`: how much a collaborator has received and the
@@ -212,18 +255,44 @@ impl SplitNairaContract {
     ///
     /// If admin is not set yet, `admin` must authorize this call.
     /// If admin is already set, the current admin must authorize this call.
+    ///
+    /// Handover semantics (#1765):
+    /// - the new admin takes effect immediately; the previous admin loses
+    ///   every admin power in the same transaction;
+    /// - setting the address that already holds the role is an authorized
+    ///   no-op: nothing is written and no event is emitted;
+    /// - the contract's own address is rejected with `InvalidAdmin`, since it
+    ///   can never authorize admin calls and would brick administration;
+    /// - project ownership is never affected by an admin change.
+    ///
+    /// Every effective change emits `admin_changed` (topics
+    /// `["admin_changed", new_admin]`, data `previous_admin`). See
+    /// `docs/contract-admin-handover.md` for the recovery model.
     pub fn set_admin(env: Env, admin: Address) -> Result<(), SplitError> {
-        if let Some(current_admin) = env
+        let previous = env
             .storage()
             .persistent()
-            .get::<DataKey, Address>(&DataKey::Admin)
-        {
+            .get::<DataKey, Address>(&DataKey::Admin);
+
+        if let Some(current_admin) = previous.clone() {
             current_admin.require_auth();
         } else {
             admin.require_auth();
         }
 
+        if admin == env.current_contract_address() {
+            return Err(SplitError::InvalidAdmin);
+        }
+        if previous.as_ref() == Some(&admin) {
+            return Ok(());
+        }
+
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        AdminChanged {
+            previous_admin: previous,
+            new_admin: admin,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -283,11 +352,7 @@ impl SplitNairaContract {
     /// * `SplitError::Unauthorized`           - caller is not the admin
     /// * `SplitError::AdminNotSet`            - admin has not been configured
     /// * `SplitError::InvalidMaxCollaborators`- value outside the allowed range
-    pub fn set_max_collaborators(
-        env: Env,
-        admin: Address,
-        value: u32,
-    ) -> Result<(), SplitError> {
+    pub fn set_max_collaborators(env: Env, admin: Address, value: u32) -> Result<(), SplitError> {
         Self::require_contract_admin(&env, &admin)?;
 
         if value < MIN_MAX_COLLABORATORS || value > MAX_MAX_COLLABORATORS {
@@ -466,6 +531,13 @@ impl SplitNairaContract {
             .persistent()
             .set(&DataKey::ProjectCount, &new_count);
 
+        // A pre-bucket deployment may still hold the legacy flat index. Fold it
+        // into buckets first so the new ID lands after the legacy IDs instead
+        // of hiding them (and so the index position matches `ProjectCount`).
+        if env.storage().persistent().has(&DataKey::ProjectIds) {
+            Self::migrate_flat_project_index(&env);
+        }
+
         // Append to bucketed index for memory-efficient pagination
         let bucket_count: u32 = env
             .storage()
@@ -622,22 +694,33 @@ impl SplitNairaContract {
         // Note: The token_client is derived directly from `project.token`.
         // This makes it correct by construction. If the user approved a different token,
         // the `token_client.transfer` call will simply fail at the Soroban level.
-        let token_client = token::Client::new(&env, &project.token);
-        let contract_address = env.current_contract_address();
-        token_client.transfer(&from, &contract_address, &amount);
-
         let prev_balance: i128 = env
             .storage()
             .persistent()
             .get::<DataKey, i128>(&DataKey::ProjectBalance(project_id.clone()))
             .unwrap_or(0);
 
-        let new_balance = prev_balance + amount;
+        // Validate every total this deposit changes *before* any token moves or
+        // storage write (#1764), so an overflow is reported as an explicit
+        // `ArithmeticOverflow` and leaves balances and accounting untouched.
+        let new_balance = prev_balance
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::get_accounted_balance(&env, &project.token)?
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
+        let token_client = token::Client::new(&env, &project.token);
+        let contract_address = env.current_contract_address();
+        token_client.transfer(&from, &contract_address, &amount);
+
         env.storage()
             .persistent()
             .set(&DataKey::ProjectBalance(project_id.clone()), &new_balance);
         Self::bump_project_ttl(&env, &project_id);
-        Self::adjust_accounted_token_balance(&env, &project.token, amount)?;
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
+        // New funds open a fresh claim window for every collaborator.
+        Self::bump_claim_epoch(&env, &project_id);
 
         DepositReceived {
             project_id: project_id.clone(),
@@ -658,13 +741,15 @@ impl SplitNairaContract {
     /// collaborators according to their basis point shares.
     ///
     /// Compatibility-sensitive invariants:
-/// - `distribution_round` increments exactly once per successful call
-/// - `total_distributed` increases by the exact amount paid out
-/// - the final collaborator receives any integer-division remainder so
-///   the full project balance is accounted for every round
-/// - Distribution is rejected if the project balance is smaller than the
-///   number of collaborators, ensuring each collaborator can receive at
-///   least one stroop.
+    /// - `distribution_round` increments exactly once per successful call
+    /// - `total_distributed` increases by the exact amount paid out
+    /// - the final collaborator receives any integer-division remainder so
+    ///   the full project balance is accounted for every round
+    /// - Distribution is rejected if the project balance is smaller than the
+    ///   number of collaborators. This is a minimum balance only: a low-bps
+    ///   share can still round down to zero, in which case no transfer or
+    ///   `payment_sent` event is emitted for that collaborator. See
+    ///   docs/contract-distribution-remainder-accounting.md.
     ///
     /// Anyone can call distribute Ã¢â‚¬â€ the math is trustless.
     ///
@@ -688,75 +773,101 @@ impl SplitNairaContract {
 
         let mut project = Self::get_project_or_err(&env, &project_id)?;
 
-       let balance: i128 = env
-    .storage()
-    .persistent()
-    .get::<DataKey, i128>(&DataKey::ProjectBalance(project_id.clone()))
-    .unwrap_or(0);
+        let balance: i128 = env
+            .storage()
+            .persistent()
+            .get::<DataKey, i128>(&DataKey::ProjectBalance(project_id.clone()))
+            .unwrap_or(0);
 
-if balance <= 0 {
-    return Err(SplitError::NoBalance);
-}
+        if balance <= 0 {
+            return Err(SplitError::NoBalance);
+        }
 
-// Reject tiny balances that would otherwise result in one collaborator
-// receiving the entire remainder while others receive zero.
-if balance < project.collaborators.len() as i128 {
-    return Err(SplitError::NoBalance);
-}
+        // Reject tiny balances that would otherwise result in one collaborator
+        // receiving the entire remainder while others receive zero.
+        if balance < project.collaborators.len() as i128 {
+            return Err(SplitError::NoBalance);
+        }
 
         let token_client = token::Client::new(&env, &project.token);
         let contract_address = env.current_contract_address();
 
-        let mut total_sent: i128 = 0;
+        // Plan the whole round before any transfer or write (#1764): every
+        // share, per-collaborator claimed total and project/token total is
+        // computed with checked arithmetic first, so an overflow returns
+        // `ArithmeticOverflow` with nothing paid out or recorded.
         let last_index = project.collaborators.len() - 1;
-
+        let mut payouts: Vec<(Address, i128, i128)> = Vec::new(&env);
+        let mut total_sent: i128 = 0;
         for (i, collab) in project.collaborators.iter().enumerate() {
-            // Calculate share using basis points
-            // For last collaborator, send remainder to avoid dust from rounding
+            // For the last collaborator, send the remainder so no dust is left.
             let amount = if i == last_index as usize {
-                balance - total_sent
+                balance
+                    .checked_sub(total_sent)
+                    .ok_or(SplitError::ArithmeticOverflow)?
             } else {
-                (balance * collab.basis_points as i128) / 10_000
+                Self::bps_share(balance, collab.basis_points)
             };
-
-            if amount > 0 {
-                token_client.transfer(&contract_address, &collab.address, &amount);
-
-                // Update claimed ledger
-                let prev_claimed: i128 = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, i128>(&DataKey::Claimed(
-                        project_id.clone(),
-                        collab.address.clone(),
-                    ))
-                    .unwrap_or(0);
-                env.storage().persistent().set(
-                    &DataKey::Claimed(project_id.clone(), collab.address.clone()),
-                    &(prev_claimed + amount),
-                );
-                Self::bump_claimed_ttl(&env, &project_id, &collab.address);
-
-                total_sent += amount;
-
-                PaymentSent {
-                    project_id: project_id.clone(),
-                    recipient: collab.address.clone(),
-                    amount,
-                }
-                .publish(&env);
+            if amount <= 0 {
+                continue;
             }
+            let prev_claimed: i128 = env
+                .storage()
+                .persistent()
+                .get::<DataKey, i128>(&DataKey::Claimed(
+                    project_id.clone(),
+                    collab.address.clone(),
+                ))
+                .unwrap_or(0);
+            let new_claimed = prev_claimed
+                .checked_add(amount)
+                .ok_or(SplitError::ArithmeticOverflow)?;
+            total_sent = total_sent
+                .checked_add(amount)
+                .ok_or(SplitError::ArithmeticOverflow)?;
+            payouts.push_back((collab.address.clone(), amount, new_claimed));
         }
 
-        let remaining_balance = balance - total_sent;
+        let remaining_balance = balance
+            .checked_sub(total_sent)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::checked_accounted_after(&env, &project.token, -total_sent)?;
+        let new_total_distributed = project
+            .total_distributed
+            .checked_add(total_sent)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_round = project
+            .distribution_round
+            .checked_add(1)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
+        for (recipient, amount, new_claimed) in payouts.iter() {
+            token_client.transfer(&contract_address, &recipient, &amount);
+            env.storage().persistent().set(
+                &DataKey::Claimed(project_id.clone(), recipient.clone()),
+                &new_claimed,
+            );
+            Self::bump_claimed_ttl(&env, &project_id, &recipient);
+
+            PaymentSent {
+                project_id: project_id.clone(),
+                recipient,
+                amount,
+            }
+            .publish(&env);
+        }
+
         env.storage().persistent().set(
             &DataKey::ProjectBalance(project_id.clone()),
             &remaining_balance,
         );
-        Self::adjust_accounted_token_balance(&env, &project.token, -total_sent)?;
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
+        // Settling the pending balance opens a fresh claim window for the
+        // next round of funds.
+        Self::bump_claim_epoch(&env, &project_id);
 
-        project.total_distributed += total_sent;
-        project.distribution_round += 1;
+        project.total_distributed = new_total_distributed;
+        project.distribution_round = new_round;
         env.storage()
             .persistent()
             .set(&DataKey::Project(project_id.clone()), &project);
@@ -795,11 +906,10 @@ if balance < project.collaborators.len() as i128 {
 
         let mut results = Vec::new(&env);
         for project_id in project_ids.iter() {
-
             if Self::is_distributions_paused(env.clone()) {
                 panic_with_error!(&env, SplitError::DistributionsPaused);
             }
-            
+
             match Self::distribute(env.clone(), project_id.clone()) {
                 Ok(_) => results.push_back((project_id, None)),
                 Err(SplitError::DistributionsPaused) => {
@@ -818,11 +928,7 @@ if balance < project.collaborators.len() as i128 {
 
     /// Self-service pull payout for one collaborator. Does not increment
     /// `distribution_round` (push-only counter).
-    pub fn claim(
-        env: Env,
-        project_id: Symbol,
-        claimer: Address,
-    ) -> Result<i128, SplitError> {
+    pub fn claim(env: Env, project_id: Symbol, claimer: Address) -> Result<i128, SplitError> {
         claimer.require_auth();
 
         let paused: bool = env
@@ -846,6 +952,21 @@ if balance < project.collaborators.len() as i128 {
         }
         let basis_points = claimer_bps.ok_or(SplitError::NotACollaborator)?;
 
+        // Duplicate-claim guard: a collaborator may claim at most once per
+        // claim epoch (see Issue #1254). A new epoch is opened by a deposit or
+        // by a push `distribute`, so an entitlement is only ever claimable a
+        // single time. Rejecting here keeps the failure deterministic and
+        // leaves contract state untouched.
+        let epoch = Self::current_claim_epoch(&env, &project_id);
+        let last_claim_epoch_key = DataKey::LastClaimEpoch(project_id.clone(), claimer.clone());
+        let last_claimed_epoch: Option<u32> = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&last_claim_epoch_key);
+        if last_claimed_epoch == Some(epoch) {
+            return Err(SplitError::AlreadyClaimed);
+        }
+
         let balance: i128 = env
             .storage()
             .persistent()
@@ -856,41 +977,61 @@ if balance < project.collaborators.len() as i128 {
             return Ok(0);
         }
 
-        let amount = (balance * basis_points as i128) / 10_000;
+        let amount = Self::bps_share(balance, basis_points);
         if amount <= 0 {
             return Ok(0);
         }
 
+        // Validate every total this claim changes before any write or token
+        // transfer (#1764).
+        let new_balance = balance
+            .checked_sub(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let new_accounted = Self::checked_accounted_after(&env, &project.token, -amount)?;
+        let new_total_distributed = project
+            .total_distributed
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+        let prev_claimed: i128 = env
+            .storage()
+            .persistent()
+            .get::<DataKey, i128>(&DataKey::Claimed(project_id.clone(), claimer.clone()))
+            .unwrap_or(0);
+        let new_claimed = prev_claimed
+            .checked_add(amount)
+            .ok_or(SplitError::ArithmeticOverflow)?;
+
         // Reduce project balance
-        env.storage().persistent().set(
-            &DataKey::ProjectBalance(project_id.clone()),
-            &(balance - amount),
-        );
-        Self::adjust_accounted_token_balance(&env, &project.token, -amount)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProjectBalance(project_id.clone()), &new_balance);
+        Self::set_accounted_token_balance(&env, &project.token, new_accounted);
 
         // Record the payout in the project distribution totals.
         let mut updated_project = project.clone();
-        updated_project.total_distributed += amount;
+        updated_project.total_distributed = new_total_distributed;
         env.storage()
             .persistent()
             .set(&DataKey::Project(project_id.clone()), &updated_project);
         Self::bump_project_ttl(&env, &project_id);
 
         // Update per-address claimed ledger
-        let prev_claimed: i128 = env
-            .storage()
-            .persistent()
-            .get::<DataKey, i128>(&DataKey::Claimed(project_id.clone(), claimer.clone()))
-            .unwrap_or(0);
         env.storage().persistent().set(
             &DataKey::Claimed(project_id.clone(), claimer.clone()),
-            &(prev_claimed + amount),
+            &new_claimed,
         );
         env.storage().persistent().set(
             &DataKey::LastClaimAmount(project_id.clone(), claimer.clone()),
             &amount,
         );
         Self::bump_claimed_ttl(&env, &project_id, &claimer);
+
+        // Record that this collaborator has claimed within the current epoch so
+        // an immediate re-claim of the same entitlement is rejected.
+        env.storage().persistent().set(
+            &DataKey::LastClaimEpoch(project_id.clone(), claimer.clone()),
+            &epoch,
+        );
 
         // Transfer tokens to claimer
         let token_client = token::Client::new(&env, &project.token);
@@ -985,35 +1126,29 @@ if balance < project.collaborators.len() as i128 {
         result
     }
 
-    pub fn list_project_summaries(
-    env: Env,
-    start: u32,
-    limit: u32,
-) -> Vec<ProjectSummary> {
-    let ids = Self::get_project_ids_from_buckets(&env, start, limit);
+    pub fn list_project_summaries(env: Env, start: u32, limit: u32) -> Vec<ProjectSummary> {
+        let ids = Self::get_project_ids_from_buckets(&env, start, limit);
 
-    let mut result = Vec::new(&env);
+        let mut result = Vec::new(&env);
 
-    for project_id in ids.iter() {
-        if let Some(project) = env
-            .storage()
-            .persistent()
-            .get::<DataKey, SplitProject>(
-                &DataKey::Project(project_id),
-            )
-        {
-            result.push_back(ProjectSummary {
-                project_id: project.project_id,
-                title: project.title,
-                owner: project.owner,
-                locked: project.locked,
-                distribution_round: project.distribution_round,
-            });
+        for project_id in ids.iter() {
+            if let Some(project) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, SplitProject>(&DataKey::Project(project_id))
+            {
+                result.push_back(ProjectSummary {
+                    project_id: project.project_id,
+                    title: project.title,
+                    owner: project.owner,
+                    locked: project.locked,
+                    distribution_round: project.distribution_round,
+                });
+            }
         }
-    }
 
-    result
-}
+        result
+    }
 
     /// Returns the project-scoped distributable balance.
     pub fn get_balance(env: Env, project_id: Symbol) -> Result<i128, SplitError> {
@@ -1076,11 +1211,19 @@ if balance < project.collaborators.len() as i128 {
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&contract_address, &to, &amount);
 
-        env.storage().persistent().extend_ttl(
-            &DataKey::AccountedTokenBalance(token.clone()),
-            PROJECT_TTL_THRESHOLD_LEDGERS,
-            PROJECT_TTL_BUMP_LEDGERS,
-        );
+        // Only renew the accounted-balance entry when it exists: this path is
+        // also the documented recovery route for direct token transfers into
+        // the contract, which can run before any project ever recorded an
+        // accounted balance, and `extend_ttl` on a missing persistent key
+        // traps the invocation.
+        let accounted_key = DataKey::AccountedTokenBalance(token.clone());
+        if env.storage().persistent().has(&accounted_key) {
+            env.storage().persistent().extend_ttl(
+                &accounted_key,
+                PROJECT_TTL_THRESHOLD_LEDGERS,
+                PROJECT_TTL_BUMP_LEDGERS,
+            );
+        }
 
         let remaining = available - amount;
         UnallocatedWithdrawn {
@@ -1180,54 +1323,7 @@ if balance < project.collaborators.len() as i128 {
     /// Migrates deprecated flat `ProjectIds` into bucketed index.
     pub fn migrate_flat_to_buckets(env: Env, admin: Address) -> Result<(), SplitError> {
         Self::require_contract_admin(&env, &admin)?;
-
-        let flat_ids: Vec<Symbol> = env
-            .storage()
-            .persistent()
-            .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
-            .unwrap_or(Vec::new(&env));
-
-        let bucket_count: u32 = env
-            .storage()
-            .persistent()
-            .get::<DataKey, u32>(&DataKey::ProjectIdsBucketCount)
-            .unwrap_or(0);
-
-        if bucket_count == 0 && flat_ids.len() > 0 {
-            for i in 0..flat_ids.len() {
-                let id = flat_ids.get(i as u32).unwrap();
-                let idx = i as u32;
-                let target_bucket = idx / PROJECT_ID_BUCKET_SIZE;
-                let offset = idx % PROJECT_ID_BUCKET_SIZE;
-                if offset == 0 {
-                    let mut bucket = Vec::new(&env);
-                    bucket.push_back(id);
-                    env.storage()
-                        .persistent()
-                        .set(&DataKey::ProjectIdsBucket(target_bucket), &bucket);
-                } else {
-                    let mut bucket: Vec<Symbol> = env
-                        .storage()
-                        .persistent()
-                        .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(target_bucket))
-                        .unwrap_or(Vec::new(&env));
-                    bucket.push_back(id);
-                    env.storage()
-                        .persistent()
-                        .set(&DataKey::ProjectIdsBucket(target_bucket), &bucket);
-                }
-            }
-            let new_bucket_count =
-                (flat_ids.len() as u32 - 1) / PROJECT_ID_BUCKET_SIZE + 1;
-            env.storage()
-                .persistent()
-                .set(&DataKey::ProjectIdsBucketCount, &new_bucket_count);
-        }
-
-        if env.storage().persistent().has(&DataKey::ProjectIds) {
-            env.storage().persistent().remove(&DataKey::ProjectIds);
-        }
-
+        Self::migrate_flat_project_index(&env);
         Ok(())
     }
 
@@ -1247,10 +1343,7 @@ if balance < project.collaborators.len() as i128 {
         let last_claim_amount = env
             .storage()
             .persistent()
-            .get::<DataKey, i128>(&DataKey::LastClaimAmount(
-                project_id,
-                collaborator,
-            ))
+            .get::<DataKey, i128>(&DataKey::LastClaimAmount(project_id, collaborator))
             .unwrap_or(0);
         Ok(ClaimableInfo {
             claimed,
@@ -1395,8 +1488,7 @@ if balance < project.collaborators.len() as i128 {
                 PROJECT_TTL_BUMP_LEDGERS,
             );
         }
-        let last_claim_key =
-            DataKey::LastClaimAmount(project_id.clone(), collaborator.clone());
+        let last_claim_key = DataKey::LastClaimAmount(project_id.clone(), collaborator.clone());
         if env.storage().persistent().has(&last_claim_key) {
             env.storage().persistent().extend_ttl(
                 &last_claim_key,
@@ -1404,6 +1496,37 @@ if balance < project.collaborators.len() as i128 {
                 PROJECT_TTL_BUMP_LEDGERS,
             );
         }
+        let last_epoch_key = DataKey::LastClaimEpoch(project_id.clone(), collaborator.clone());
+        if env.storage().persistent().has(&last_epoch_key) {
+            env.storage().persistent().extend_ttl(
+                &last_epoch_key,
+                PROJECT_TTL_THRESHOLD_LEDGERS,
+                PROJECT_TTL_BUMP_LEDGERS,
+            );
+        }
+    }
+
+    /// Reads the current claim epoch for a project (0 when never bumped).
+    fn current_claim_epoch(env: &Env, project_id: &Symbol) -> u32 {
+        env.storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::ClaimEpoch(project_id.clone()))
+            .unwrap_or(0)
+    }
+
+    /// Advances the project's claim epoch, opening a fresh claim window for
+    /// every collaborator. Called whenever new funds arrive (`deposit`) or the
+    /// pending balance is settled by a push `distribute`.
+    fn bump_claim_epoch(env: &Env, project_id: &Symbol) {
+        let current = Self::current_claim_epoch(env, project_id);
+        let next = current.saturating_add(1);
+        let key = DataKey::ClaimEpoch(project_id.clone());
+        env.storage().persistent().set(&key, &next);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PROJECT_TTL_THRESHOLD_LEDGERS,
+            PROJECT_TTL_BUMP_LEDGERS,
+        );
     }
 
     fn require_contract_admin(env: &Env, admin: &Address) -> Result<(), SplitError> {
@@ -1479,83 +1602,201 @@ if balance < project.collaborators.len() as i128 {
         Ok(())
     }
 
-    /// Reads project IDs from the bucketed index for the requested range.
-    /// Falls back to the flat ProjectIds Vec if bucketed index is empty.
+    /// Reads project IDs for the requested page (#1762).
+    ///
+    /// Pagination contract (see docs/contract-project-pagination.md):
+    /// - The canonical order is every bucketed ID in bucket/slot order,
+    ///   followed by any legacy flat-index (`ProjectIds`) IDs that are not yet
+    ///   bucketed, in legacy order. A page `(start, limit)` is the slice
+    ///   `[start, start + min(limit, MAX_PROJECT_PAGE_SIZE))` of that order.
+    /// - Concatenating consecutive pages returns every indexed ID exactly
+    ///   once: no duplicates, no omissions, including across bucket boundaries
+    ///   and across the bucket → legacy transition of a partially migrated index.
+    /// - Bucket positions are fixed-size slots (`PROJECT_ID_BUCKET_SIZE`), so a
+    ///   missing bucket record or a short non-final bucket leaves a gap in
+    ///   positions; a page may then hold fewer than `limit` IDs, but paging on
+    ///   by `limit` still never skips or repeats an ID.
+    /// - `limit == 0`, `start` past the end and `start` near `u32::MAX` return
+    ///   an empty page; positions never overflow (saturating arithmetic).
     fn get_project_ids_from_buckets(env: &Env, start: u32, limit: u32) -> Vec<Symbol> {
+        let limit = limit.min(MAX_PROJECT_PAGE_SIZE);
+        let mut ids = Vec::new(env);
+        if limit == 0 {
+            return ids;
+        }
+        let end = start.saturating_add(limit);
+
         let bucket_count: u32 = env
             .storage()
             .persistent()
             .get::<DataKey, u32>(&DataKey::ProjectIdsBucketCount)
             .unwrap_or(0);
 
+        // 1. Bucketed slots: [0, bucket_slots).
+        let mut bucket_slots: u32 = 0;
         if bucket_count > 0 {
-            let mut ids = Vec::new(env);
+            let last_len = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(bucket_count - 1))
+                .map(|b| b.len())
+                .unwrap_or(0);
+            bucket_slots = (bucket_count - 1)
+                .saturating_mul(PROJECT_ID_BUCKET_SIZE)
+                .saturating_add(last_len);
+
             let mut idx = start;
-            let end = start.saturating_add(limit);
-            while idx < end {
+            while idx < end && idx < bucket_slots {
                 let bucket = idx / PROJECT_ID_BUCKET_SIZE;
                 if bucket >= bucket_count {
                     break;
                 }
                 let offset = idx % PROJECT_ID_BUCKET_SIZE;
+                let next_bucket_start = (bucket + 1).saturating_mul(PROJECT_ID_BUCKET_SIZE);
                 let bucket_data: Vec<Symbol> = env
                     .storage()
                     .persistent()
                     .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(bucket))
                     .unwrap_or(Vec::new(env));
-                let remaining_in_bucket = bucket_data.len().saturating_sub(offset as u32);
-                if remaining_in_bucket == 0 {
-                    let next_bucket_idx = (bucket + 1) * PROJECT_ID_BUCKET_SIZE;
-                    if next_bucket_idx <= idx {
-                        break;
-                    }
-                    idx = next_bucket_idx;
-                    continue;
-                }
-                let needed = end.saturating_sub(idx);
-                let take = remaining_in_bucket.min(needed);
+                let remaining_in_bucket = bucket_data.len().saturating_sub(offset);
+                let take = remaining_in_bucket.min(end.saturating_sub(idx));
                 for i in 0..take {
                     if let Some(id) = bucket_data.get(offset + i) {
                         ids.push_back(id);
                     }
                 }
-                idx += take;
+                // Skip the rest of a short/missing bucket's slots.
+                idx = if take < remaining_in_bucket {
+                    idx + take
+                } else {
+                    next_bucket_start
+                };
             }
-            ids
-        } else {
-            env.storage()
+        }
+
+        // 2. Legacy flat IDs not yet bucketed: [bucket_slots, ...).
+        if end > bucket_slots {
+            if let Some(flat) = env
+                .storage()
                 .persistent()
                 .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
-                .unwrap_or(Vec::new(env))
+            {
+                let bucketed = if bucket_count > 0 {
+                    Self::get_bucketed_project_ids(env)
+                } else {
+                    Vec::new(env)
+                };
+                let skip = start.saturating_sub(bucket_slots);
+                let mut position: u32 = 0;
+                for id in flat.iter() {
+                    if ids.len() >= limit {
+                        break;
+                    }
+                    if bucketed.contains(&id) {
+                        continue;
+                    }
+                    if position >= skip {
+                        ids.push_back(id);
+                    }
+                    position += 1;
+                }
+            }
         }
+
+        ids
     }
 
-    /// Loads all project IDs by iterating buckets. Falls back to flat Vec.
+    /// Loads all project IDs: the bucketed index plus any legacy flat-index IDs
+    /// not yet migrated. Accounting sums depend on this seeing every project,
+    /// so a partially migrated (mixed) index must never hide legacy IDs.
     fn get_all_project_ids(env: &Env) -> Vec<Symbol> {
+        let mut all = Self::get_bucketed_project_ids(env);
+        if let Some(flat) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
+        {
+            for id in flat.iter() {
+                if !all.contains(&id) {
+                    all.push_back(id);
+                }
+            }
+        }
+        all
+    }
+
+    fn get_bucketed_project_ids(env: &Env) -> Vec<Symbol> {
+        let bucket_count: u32 = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::ProjectIdsBucketCount)
+            .unwrap_or(0);
+        let mut all = Vec::new(env);
+        for i in 0..bucket_count {
+            let bucket: Vec<Symbol> = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(i))
+                .unwrap_or(Vec::new(env));
+            for id in bucket.iter() {
+                all.push_back(id);
+            }
+        }
+        all
+    }
+
+    /// Appends one ID to the last bucket, opening a new bucket when full.
+    fn append_project_id_to_buckets(env: &Env, project_id: &Symbol) {
         let bucket_count: u32 = env
             .storage()
             .persistent()
             .get::<DataKey, u32>(&DataKey::ProjectIdsBucketCount)
             .unwrap_or(0);
         if bucket_count > 0 {
-            let mut all = Vec::new(env);
-            for i in 0..bucket_count {
-                let bucket: Vec<Symbol> = env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(i))
-                    .unwrap_or(Vec::new(env));
-                for id in bucket.iter() {
-                    all.push_back(id);
-                }
-            }
-            all
-        } else {
-            env.storage()
+            let last = bucket_count - 1;
+            let mut bucket: Vec<Symbol> = env
+                .storage()
                 .persistent()
-                .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
-                .unwrap_or(Vec::new(env))
+                .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIdsBucket(last))
+                .unwrap_or(Vec::new(env));
+            if bucket.len() < PROJECT_ID_BUCKET_SIZE {
+                bucket.push_back(project_id.clone());
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::ProjectIdsBucket(last), &bucket);
+                return;
+            }
         }
+        let mut bucket = Vec::new(env);
+        bucket.push_back(project_id.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProjectIdsBucket(bucket_count), &bucket);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ProjectIdsBucketCount, &(bucket_count + 1));
+    }
+
+    /// Folds the deprecated flat `ProjectIds` index into the bucketed index,
+    /// preserving legacy order and skipping IDs already bucketed, then removes
+    /// the flat key. Idempotent; never drops an ID, even from a mixed index.
+    fn migrate_flat_project_index(env: &Env) {
+        let flat: Vec<Symbol> = match env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Symbol>>(&DataKey::ProjectIds)
+        {
+            Some(flat) => flat,
+            None => return,
+        };
+        let mut bucketed = Self::get_bucketed_project_ids(env);
+        for id in flat.iter() {
+            if !bucketed.contains(&id) {
+                Self::append_project_id_to_buckets(env, &id);
+                bucketed.push_back(id);
+            }
+        }
+        env.storage().persistent().remove(&DataKey::ProjectIds);
     }
 
     fn get_accounted_balance(env: &Env, token: &Address) -> Result<i128, SplitError> {
@@ -1569,27 +1810,45 @@ if balance < project.collaborators.len() as i128 {
         Self::sum_project_balances_for_token(env, token)
     }
 
-    fn adjust_accounted_token_balance(
+    /// `floor(amount * basis_points / 10_000)` without the intermediate
+    /// product, so it is exact for every non-negative `amount` up to
+    /// `i128::MAX` (#1764). Splits `amount` into `q * 10_000 + r`; both
+    /// partial products are bounded by `amount`, so neither can overflow.
+    /// Identical to the previous `(amount * bps) / 10_000` wherever that did
+    /// not overflow.
+    fn bps_share(amount: i128, basis_points: u32) -> i128 {
+        let bps = basis_points as i128;
+        let q = amount / 10_000;
+        let r = amount % 10_000;
+        q * bps + (r * bps) / 10_000
+    }
+
+    /// The accounted total for `token` after applying `delta`, with overflow
+    /// and underflow (a negative total) reported as `ArithmeticOverflow`.
+    /// Seeds from the live project sum when no cache exists yet (legacy state).
+    fn checked_accounted_after(
         env: &Env,
         token: &Address,
         delta: i128,
-    ) -> Result<(), SplitError> {
-        let key = DataKey::AccountedTokenBalance(token.clone());
-        let prev: i128 = env
-            .storage()
-            .persistent()
-            .get::<DataKey, i128>(&key)
-            .unwrap_or(0);
-        let next = prev
+    ) -> Result<i128, SplitError> {
+        let next = Self::get_accounted_balance(env, token)?
             .checked_add(delta)
             .ok_or(SplitError::ArithmeticOverflow)?;
-        env.storage().persistent().set(&key, &next);
+        if next < 0 {
+            return Err(SplitError::ArithmeticOverflow);
+        }
+        Ok(next)
+    }
+
+    /// Write a pre-validated accounted total for `token` and renew its TTL.
+    fn set_accounted_token_balance(env: &Env, token: &Address, value: i128) {
+        let key = DataKey::AccountedTokenBalance(token.clone());
+        env.storage().persistent().set(&key, &value);
         env.storage().persistent().extend_ttl(
             &key,
             PROJECT_TTL_THRESHOLD_LEDGERS,
             PROJECT_TTL_BUMP_LEDGERS,
         );
-        Ok(())
     }
 
     fn sum_project_balances_for_token(env: &Env, token: &Address) -> Result<i128, SplitError> {
@@ -1618,4 +1877,3 @@ if balance < project.collaborators.len() as i128 {
         Ok(total)
     }
 }
-

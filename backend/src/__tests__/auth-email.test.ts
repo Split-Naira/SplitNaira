@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authEmailRouter } from "../routes/auth-email.js";
 import { errorHandler, notFoundHandler } from "../middleware/error.js";
 import { requestIdMiddleware } from "../middleware/request-id.js";
+import { signToken } from "../services/jwt.js";
 
 const findOneMock = vi.fn();
 const sendPasswordResetEmailMock = vi.fn();
@@ -15,6 +16,12 @@ vi.mock("../services/database.js", () => ({
       findOne: findOneMock,
     }),
   }),
+}));
+
+vi.mock("../services/session-revocation.js", () => ({
+  getSessionVersion: vi.fn(async () => 0),
+  getMaxSessionVersionForEmail: vi.fn(async () => 0),
+  revokeSessionsForEmail: vi.fn(async () => 1),
 }));
 
 vi.mock("../services/email-provider.js", async () => {
@@ -113,8 +120,11 @@ describe("Auth Email Flows", () => {
       .expect(202);
 
     const token = sendInvitationEmailMock.mock.calls[0]?.[0]?.token;
+    const acceptorWallet = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBWHF";
+    const sessionToken = signToken(acceptorWallet, 0, true);
     const response = await request(app)
       .post("/auth/invitations/accept")
+      .set("Authorization", `Bearer ${sessionToken}`)
       .send({ token });
 
     expect(response.status).toBe(200);

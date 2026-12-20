@@ -42,7 +42,18 @@ const serverMock = {
 // and so rpc.Server calls are intercepted by serverMock.
 // This mirrors the approach used in splits.test.ts.
 // ---------------------------------------------------------------------------
-vi.mock("@stellar/stellar-sdk", () => {
+// The expiration store is off-chain (Postgres); these route tests run without
+// a database, so model every project as non-expiring.
+vi.mock("../services/project-expiration.js", () => ({
+  assertProjectNotExpired: vi.fn().mockResolvedValue(undefined),
+  getProjectExpiration: vi.fn().mockResolvedValue(undefined),
+  recordSplitCreated: vi.fn().mockResolvedValue(undefined),
+  recordSplitCreationIntent: vi.fn().mockResolvedValue(undefined),
+  configureProjectExpiration: vi.fn().mockResolvedValue({ expiresAt: null }),
+}));
+
+vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
+  const { StrKey } = await importOriginal<typeof import("@stellar/stellar-sdk")>();
   class ScMapEntry {
     key: unknown;
     val: unknown;
@@ -59,16 +70,18 @@ vi.mock("@stellar/stellar-sdk", () => {
     require("@stellar/stellar-sdk") as typeof import("@stellar/stellar-sdk");
 
   return {
+    // Real StrKey: env and address validation depend on its checksum logic.
+    StrKey,
     Address: {
       fromString: vi.fn((address: string) => ({
         toScVal: () => ({ address })
       }))
     },
     BASE_FEE: 100,
-    Contract: vi.fn().mockImplementation(() => ({
+    Contract: vi.fn().mockImplementation(function () { return {
       call: (method: string, ...args: unknown[]) => ({ method, args })
-    })),
-    TransactionBuilder: vi.fn().mockImplementation(() => ({
+    }; }),
+    TransactionBuilder: vi.fn().mockImplementation(function () { return {
       addOperation: function (op: unknown) {
         this.op = op;
         return this;
@@ -79,11 +92,11 @@ vi.mock("@stellar/stellar-sdk", () => {
       build: function () {
         return { preparedOperation: this.op };
       }
-    })),
+    }; }),
     nativeToScVal: realNativeToScVal,
     scValToNative: realScValToNative,
     rpc: {
-      Server: vi.fn(() => serverMock)
+      Server: vi.fn().mockImplementation(function () { return serverMock; })
     },
     xdr: {
       ScVal: {
@@ -112,7 +125,7 @@ vi.mock("../services/stellar.js", () => {
       horizonUrl: "http://horizon.test",
       sorobanRpcUrl: "http://rpc.test",
       networkPassphrase: "Test SDF Network",
-      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
       simulatorAccount: "GSIMULATOR"
     }),
     getStellarRpcServer: () => serverMock,
@@ -137,6 +150,15 @@ const COLLAB_A = "GCOLLAB0000000000000000000000000000000000000000000000001";
 const COLLAB_B = "GCOLLAB0000000000000000000000000000000000000000000000002";
 const PROJECT_ID = "e2e_happy_001";
 const DEPOSIT_AMOUNT = 10_000_000; // 1 XLM in stroops
+// Soroban RPC returns 64-char hex transaction hashes; history events are
+// validated against that format (Issue #1494).
+const TX_HASH = {
+  round1: "a1".repeat(32),
+  paymentA: "b2".repeat(32),
+  paymentB: "c3".repeat(32),
+  fullRound: "d4".repeat(32),
+  fullPaymentA: "e5".repeat(32),
+};
 
 const createPayload = {
   owner: OWNER,
@@ -169,7 +191,7 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
     process.env.HORIZON_URL = "https://horizon.test";
     process.env.SOROBAN_RPC_URL = "https://soroban.test";
     process.env.SOROBAN_NETWORK_PASSPHRASE = "Test SDF Network";
-    process.env.CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    process.env.CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
     process.env.SIMULATOR_ACCOUNT = "GSIMULATOR";
   });
 
@@ -283,7 +305,7 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
         events: [
           {
             value: nativeToScVal([1, BigInt(DEPOSIT_AMOUNT)]),
-            txHash: "TXHASH_ROUND_1",
+            txHash: TX_HASH.round1,
             ledgerClosedAt: "2026-04-01T10:00:00Z",
             id: "round-event-1"
           }
@@ -294,13 +316,13 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
         events: [
           {
             value: nativeToScVal([COLLAB_A, BigInt(6_000_000)]),
-            txHash: "TXHASH_PAYMENT_A",
+            txHash: TX_HASH.paymentA,
             ledgerClosedAt: "2026-04-01T10:00:01Z",
             id: "payment-event-a"
           },
           {
             value: nativeToScVal([COLLAB_B, BigInt(4_000_000)]),
-            txHash: "TXHASH_PAYMENT_B",
+            txHash: TX_HASH.paymentB,
             ledgerClosedAt: "2026-04-01T10:00:01Z",
             id: "payment-event-b"
           }
@@ -315,7 +337,7 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
     const roundEvent = res.body.items.find((e: { type: string }) => e.type === "round");
     expect(roundEvent, "[history] distribution_complete event missing").toBeDefined();
     expect(roundEvent.round).toBe(1);
-    expect(roundEvent.txHash).toBe("TXHASH_ROUND_1");
+    expect(roundEvent.txHash).toBe(TX_HASH.round1);
 
     const paymentEvents = res.body.items.filter((e: { type: string }) => e.type === "payment");
     expect(paymentEvents, "[history] payment_sent events missing").toHaveLength(2);
@@ -378,7 +400,7 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
         events: [
           {
             value: nativeToScVal([1, BigInt(DEPOSIT_AMOUNT)]),
-            txHash: "TXHASH_FULL_ROUND",
+            txHash: TX_HASH.fullRound,
             ledgerClosedAt: "2026-04-01T12:00:00Z",
             id: "full-round-1"
           }
@@ -388,7 +410,7 @@ describe("E2E happy path: create → deposit → distribute → history", () => 
         events: [
           {
             value: nativeToScVal([COLLAB_A, BigInt(6_000_000)]),
-            txHash: "TXHASH_FULL_PAY_A",
+            txHash: TX_HASH.fullPaymentA,
             ledgerClosedAt: "2026-04-01T12:00:01Z",
             id: "full-payment-a"
           }

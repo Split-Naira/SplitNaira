@@ -17,13 +17,16 @@ Source: `backend/src/routes/metrics.ts`, `backend/src/services/metrics.ts`, `bac
 | `splitnaira_http_request_duration_seconds_sum` | gauge | `method`, `route` | Backend | Route P99 > 5s | Request Latency by Route |
 | `splitnaira_http_request_duration_seconds_count` | gauge | `method`, `route` | Backend | — | Request Latency (companion) |
 | `splitnaira_http_requests_inflight` | gauge | — | Backend | Sustained >50 | In-Flight Requests |
-| `splitnaira_validation_failures_total` | counter | — | Backend | Any >0 in 1h | Response Validation Failures |
+| `splitnaira_http_request_payload_bytes` | histogram | `route_group`, `le` | Backend | P95 per group doubles week-over-week | Request Payload Size by Route Group |
+| `splitnaira_http_request_payload_rejected_total` | counter | `route_group` | Backend | >10 in 15m for one group | Oversized Payload Rejections (413) |
+| `splitnaira_validation_failures_total` | counter | — | Backend | Warning: >=1% of requests and >=5 failures in 5m, sustained 5m. Critical: >=5% and >=10 failures in 5m, sustained 5m. | Response Validation Failures |
 | `splitnaira_info` | gauge | `version` | Platform | — | Service Version |
 
 ### Notes
 - Latency metrics use `process.hrtime.bigint()` via the `metricsMiddleware` in `index.ts`.
 - Validation failures are tracked in `middleware/validateResponse.ts`.
 - Inflight tracking increments on request entry and decrements on response finish or close.
+- Payload size telemetry (Issue #1090) comes from `payloadSizeMetricsMiddleware`, mounted before `express.json` so 413 rejections are counted. It records declared `Content-Length` only, and `route_group` is a fixed set (`other` for unmatched paths). See the [observability runbook](./runbooks/observability.md#request-payload-size-telemetry-issue-1090).
 
 ### Missing (TODO)
 - Per-status breakdown alert (5xx spike auto-alert).
@@ -74,18 +77,47 @@ Source: No dedicated DB metrics are currently exported. The health endpoint (`ro
 
 ## 4. Stellar RPC / Soroban Metrics
 
-Source: Health endpoint runs `checkSorobanReachability()` and `checkContractHealth()`. No Prometheus metrics are exposed for RPC performance.
+Source: Issue #836 wired `executeWithRetry` to record structured metrics.
+Health endpoint runs `checkSorobanReachability()` and `checkContractHealth()`.
 
 | Metric | Type | Labels | Owner | Alert Threshold | Status |
 |--------|------|--------|-------|----------------|--------|
+| `splitnaira_rpc_retry_attempts_total` | counter | — | Backend | Sustained > 2x baseline | ✅ Live (Issue #836) |
+| `splitnaira_rpc_retry_max_attempts_reached_total` | counter | — | Backend | Any >0 in 5m (warn); repeated (see #1164 below) escalates | ✅ Live (Issue #836) |
+| `splitnaira_rpc_retry_duration_ms_total` | counter | — | Backend | Increase > 60s/15m | ✅ Live (Issue #836) |
+| `splitnaira_rpc_retry_outcomes_total` | counter | `operation`, `outcome`, `endpoint` | Backend | Timeouts / exhausted >0 | ✅ Live (Issue #836) |
+| `splitnaira_rpc_retry_budget_max_retries` | gauge | — | Backend | — (config, currently 5) | ✅ Live (Issue #1089) |
+| `splitnaira_rpc_retry_budget_sequences_total` | counter | `operation`, `endpoint` | Backend | — | ✅ Live (Issue #1089) |
+| `splitnaira_rpc_retry_budget_allowed_total` | counter | `operation`, `endpoint` | Backend | — (burn ratio denominator) | ✅ Live (Issue #1089) |
+| `splitnaira_rpc_retry_budget_used_total` | counter | `operation`, `endpoint` | Backend | used/allowed > 0.25 for 15m | ✅ Live (Issue #1089) |
+| `splitnaira_rpc_retry_budget_exhausted_total` | counter | `operation`, `endpoint` | Backend | >=3 per operation in 15m (page) | ✅ Live (Issue #1089) |
 | `rpc_request_duration_seconds` | histogram | `endpoint` | Backend | P99 > 5s | ❌ Missing |
-| `rpc_request_errors_total` | counter | `endpoint`, `code` | Backend | Any >0 | ❌ Missing |
+| `rpc_request_errors_total` | counter | `endpoint`, `code` | Backend | Any >0 | ✅ Partial (Issue #836 covers retry outcomes) |
 | `rpc_simulation_latency_seconds` | histogram | — | Backend | P99 > 3s | ❌ Missing |
 | `contract_call_duration_seconds` | histogram | `method` | Backend | P99 > 5s | ❌ Missing |
 
 ### Existing Health Checks
 - `/health/ready` checks Soroban RPC reachability and contract simulation.
 - Failures set component status to `not_ready` and return 503.
+
+### Issue #836: How retry metrics are recorded
+- Per-attempt: `recordRpcRetryAttempt(operation, endpoint, attempt, delayMs)`
+  increments `splitnaira_rpc_retry_attempts_total` and, when `delayMs > 0`,
+  `splitnaira_rpc_retry_duration_ms_total`.
+- Per-final-outcome: `recordRpcRetryOutcome(operation, outcome, endpoint)`
+  increments `splitnaira_rpc_retry_outcomes_total{operation, outcome, endpoint}`
+  and bumps `splitnaira_rpc_retry_max_attempts_reached_total` when outcome is
+  `exhausted`.
+- Outcomes: `success`, `validation_error`, `timeout`, `exhausted`,
+  `transient_failure` (reserved for future behaviour changes).
+
+### Issue #1089: Bounded retry budget
+- `maxRetries` is clamped to `RPC_RETRY_BUDGET_MAX_RETRIES` (5) in
+  `services/rpc-retry-budget.ts`; clamping logs `RPC retry budget clamped`.
+- Each finished sequence records its granted budget, the retries it used, and
+  whether it exhausted the budget (error *or* timeout on the last attempt).
+- All split route/service call sites now pass an `operation` label, so these
+  series (and the #836 ones) no longer collapse into `operation="unknown"`.
 
 ### TODO (follow-up)
 - Export RPC call timings from `lib/soroban-transaction.ts` and `services/contract.ts`.
@@ -117,7 +149,7 @@ Source: `frontend/src/hooks/useWallet.ts` captures Sentry errors. No Prometheus 
 
 ## 6. Payout / Transaction Metrics
 
-Source: `services/PayoutHistoryService.ts`, `services/EventListenerService.ts`. No dedicated metrics exported.
+Source: `services/PayoutHistoryService.ts`, `services/EventListenerService.ts`.
 
 | Metric | Type | Labels | Owner | Alert Threshold | Status |
 |--------|------|--------|-------|----------------|--------|
@@ -126,10 +158,15 @@ Source: `services/PayoutHistoryService.ts`, `services/EventListenerService.ts`. 
 | `payouts_failed_total` | counter | `token`, `reason` | Backend | Any >0 | ❌ Missing |
 | `tx_submit_duration_seconds` | histogram | — | Backend | P99 > 30s | ❌ Missing |
 | `tx_poll_cycles_total` | counter | `status` | Backend | — | ❌ Missing |
+| `splitnaira_event_listener_ledger_lag` | gauge | — | Backend / Platform | >20 for 5m warning; >100 for 10m critical | ✅ Live |
+| `splitnaira_event_listener_last_processed_ledger` | gauge | — | Backend | — | ✅ Live |
+| `splitnaira_event_listener_latest_observed_ledger` | gauge | — | Backend | — | ✅ Live |
 
 ### Existing Coverage
 - Soroban transaction submit and poll errors captured in Sentry (`soroban-transaction.ts`).
 - Payout history service logs errors via Winston logger.
+- Listener ledger position is persisted alongside its cursor and exposed through
+  `/metrics`; see the [observability runbook](./runbooks/observability.md#background-listener-ledger-lag).
 
 ### TODO (follow-up)
 - Instrument `submitSorobanTransactionAndPoll()` with duration histogram and status counters.
@@ -144,16 +181,28 @@ Source: `routes/events.ts`, `services/EventListenerService.ts`
 | Metric | Type | Labels | Owner | Alert Threshold | Dashboard Panel |
 |--------|------|--------|-------|----------------|-----------------|
 | `sse_connections_active` | gauge | — | Backend | >100 | Active SSE Connections |
+| `sse_disconnects_total` | counter | — | Backend | Sustained rate spike vs. baseline | SSE Disconnects (#1166) |
 | `sse_connections_total` | counter | — | Backend | — | SSE Connection Rate |
 | `sse_errors_total` | counter | — | Backend | Any >0 in 5m | SSE Errors |
 
 ### Existing
-- Active connections tracked in-memory via `metricsService.incrementSseConnections()`.
-- Connection count exposed as `sse_connections_active`.
+- Active connections tracked in-memory and incremented/decremented on every
+  SSE connect/disconnect in `routes/events.ts` (both `GET /events` and
+  `GET /events/transactions/:txHash`), exposed as `sse_connections_active`
+  (#1166 — previously defined but never actually wired to a connection
+  event, so it always read `0`).
+- Cumulative disconnects tracked via `recordSseDisconnect()`, exposed as
+  `sse_disconnects_total` (#1166). Sudden spikes in this counter's rate
+  (`rate(sse_disconnects_total[5m])`) indicate client churn — proxy
+  timeouts, backend restarts, or a frontend reconnect loop — worth a
+  dedicated panel even though `sse_connections_active` alone can't show it
+  (a gauge that returns to the same value after a burst of disconnects and
+  reconnects looks unremarkable on its own).
 
 ### Missing (TODO)
 - Connection duration histogram.
 - Error type breakdown (timeout vs. invalid txHash vs. listener limit).
+- `sse_connections_total` (cumulative opens, distinct from the active gauge).
 
 ---
 

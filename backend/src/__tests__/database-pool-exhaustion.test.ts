@@ -8,7 +8,7 @@ const testEnv = {
   HORIZON_URL: "https://horizon-testnet.stellar.org",
   SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
   SOROBAN_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
-  CONTRACT_ID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  CONTRACT_ID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
   SIMULATOR_ACCOUNT: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
   NODE_ENV: "test",
 };
@@ -94,7 +94,6 @@ describe("database connection pool exhaustion", () => {
   });
 
   it("retries on deadlock and eventually succeeds", async () => {
-    let attempt = 0;
 
     vi.spyOn(DataSource.prototype, "initialize").mockImplementation(
       async function (this: DataSource) {
@@ -120,6 +119,7 @@ describe("database connection pool exhaustion", () => {
 
     await initDatabase();
 
+    let attempt = 0;
     const callback = vi.fn().mockImplementation(async () => {
       attempt++;
       if (attempt < 3) {
@@ -214,7 +214,6 @@ describe("database connection pool exhaustion", () => {
   });
 
   it("rolls back non-deadlock errors without retry", async () => {
-    let attempt = 0;
 
     vi.spyOn(DataSource.prototype, "initialize").mockImplementation(
       async function (this: DataSource) {
@@ -241,7 +240,6 @@ describe("database connection pool exhaustion", () => {
     await initDatabase();
 
     const callback = vi.fn().mockImplementation(async () => {
-      attempt++;
       throw new Error("Unique constraint violation");
     });
 

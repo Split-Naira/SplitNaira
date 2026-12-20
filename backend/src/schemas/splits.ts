@@ -1,3 +1,8 @@
+import {
+  MAX_SEARCH_QUERY_LENGTH,
+  MAX_TYPE_FILTER_LENGTH,
+  normalizeSearchQuery,
+} from "../services/project-search.js";
 import { z } from "zod";
 import { CollaboratorSchema } from "../generated/contract-types.js";
 import { Address } from "@stellar/stellar-sdk";
@@ -71,9 +76,18 @@ export const createSplitSchema = z
     title: titleField,
     projectType: projectTypeField,
     token: stellarAddressSchema.describe("token"),
-    collaborators: z.array(collaboratorSchema).min(2, "at least 2 collaborators are required")
+    collaborators: z.array(collaboratorSchema).min(2, "at least 2 collaborators are required"),
+    expiresAt: z.string().datetime().optional()
   })
   .superRefine((payload, ctx) => {
+    if (payload.expiresAt && new Date(payload.expiresAt).getTime() <= Date.now()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["expiresAt"],
+        message: "expiresAt must be in the future",
+      });
+    }
+
     const totalBasisPoints = payload.collaborators.reduce(
       (sum, collaborator) => sum + collaborator.basisPoints,
       0
@@ -110,12 +124,18 @@ export const lockProjectSchema = z.object({
   owner: stellarAddressSchema.describe("owner")
 });
 
+export const updateExpirationSchema = z.object({
+  owner: stellarAddressSchema.describe("owner"),
+  expiresAt: z.string().datetime().nullable()
+});
+
 export const depositSchema = z.object({
   from: stellarAddressSchema.describe("from"),
   amount: z
     .number()
     .positive("amount must be greater than 0")
-    .describe("deposit amount in stroops")
+    .describe("deposit amount in stroops"),
+  token: stellarAddressSchema.describe("token")
 });
 
 export const updateMetadataSchema = z.object({
@@ -164,8 +184,24 @@ export const allowlistQuerySchema = z.object({
 export const listProjectsSchema = z.object({
   start: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(100).default(10),
-  search: z.string().optional(),
-  type: z.string().optional(),
+  // #1751: searches title, project ID, collaborator alias and address.
+  // Normalized (NFKC, trimmed, whitespace collapsed, lower-cased); an empty
+  // query after normalization means "no search".
+  search: z
+    .string()
+    .max(MAX_SEARCH_QUERY_LENGTH * 2, `search must be at most ${MAX_SEARCH_QUERY_LENGTH} characters`)
+    .transform((value) => normalizeSearchQuery(value))
+    .refine((value) => value.length <= MAX_SEARCH_QUERY_LENGTH, {
+      message: `search must be at most ${MAX_SEARCH_QUERY_LENGTH} characters`,
+    })
+    .transform((value) => (value.length > 0 ? value : undefined))
+    .optional(),
+  type: z
+    .string()
+    .trim()
+    .max(MAX_TYPE_FILTER_LENGTH, `type must be at most ${MAX_TYPE_FILTER_LENGTH} characters`)
+    .transform((value) => (value.length > 0 ? value.toLowerCase() : undefined))
+    .optional(),
   cursor: z.string().optional(),
 });
 

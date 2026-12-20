@@ -7,7 +7,7 @@ import { requestIdMiddleware } from "../middleware/request-id.js";
 import { signToken } from "../services/jwt.js";
 
 const findOneMock = vi.fn();
-const existMock = vi.fn();
+const existsMock = vi.fn();
 const createMock = vi.fn();
 const saveMock = vi.fn();
 const commitMock = vi.fn();
@@ -18,7 +18,7 @@ vi.mock("../services/database.js", () => ({
   getDataSource: () => ({
     getRepository: () => ({
       findOne: findOneMock,
-      exist: existMock,
+      exists: existsMock,
       create: createMock,
       save: saveMock
     })
@@ -34,7 +34,7 @@ vi.mock("../services/database.js", () => ({
   }) => Promise<unknown>) => {
     const repository = {
       findOne: findOneMock,
-      exist: existMock,
+      exists: existsMock,
       create: createMock,
       save: saveMock
     };
@@ -74,7 +74,7 @@ describe("User Registration API", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     createMock.mockImplementation((input) => input);
-    existMock.mockResolvedValue(false);
+    existsMock.mockResolvedValue(false);
     saveMock.mockImplementation(async (input) => ({
       id: "11111111-1111-4111-8111-111111111111",
       role: "customer",
@@ -138,7 +138,7 @@ describe("User Registration API", () => {
     });
 
     it("should reject duplicate wallet address", async () => {
-      existMock.mockResolvedValue(true);
+      existsMock.mockResolvedValue(true);
       const app = createApp();
 
       const response = await request(app)
@@ -243,7 +243,7 @@ describe("User Registration API", () => {
       expect(response.body.alias).toBe("LoginUser");
     });
 
-    it("should return 404 for non-existent user", async () => {
+    it("should return a generic 401 for non-existent user", async () => {
       findOneMock.mockResolvedValue(null);
       const app = createApp();
 
@@ -251,7 +251,7 @@ describe("User Registration API", () => {
         .post("/users/login")
         .send({ walletAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" });
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(401);
     });
 
     it("should reject invalid wallet address format", async () => {
@@ -323,7 +323,7 @@ describe("User Registration API", () => {
       saveMock.mockResolvedValue({
         id: "22222222-2222-4222-8222-222222222222",
         walletAddress,
-        email: "new@example.com",
+        email: "old@example.com",
         alias: "NewAlias",
         role: "customer",
         isActive: true,
@@ -338,12 +338,14 @@ describe("User Registration API", () => {
         .patch("/users/me")
         .set("Authorization", `Bearer ${token}`)
         .send({
-          email: "new@example.com",
+          // Resending the current address is a no-op; changing it needs the
+          // confirmation workflow (#1448), covered in email-change.test.ts.
+          email: "old@example.com",
           alias: "NewAlias"
         });
 
       expect(response.status).toBe(200);
-      expect(response.body.email).toBe("new@example.com");
+      expect(response.body.email).toBe("old@example.com");
       expect(response.body.alias).toBe("NewAlias");
       expect(response.body.createdAt).toBe(createdAt.toISOString());
       expect(response.body.updatedAt).toBe(updatedAtAfter.toISOString());
@@ -425,6 +427,118 @@ describe("User Registration API", () => {
         .expect(404);
 
       expect(response.body.error).toBeDefined();
+    });
+  });
+});
+
+describe("Soft delete (#1333)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    createMock.mockImplementation((input) => input);
+    existsMock.mockResolvedValue(false);
+    saveMock.mockImplementation(async (input) => ({
+      id: "11111111-1111-4111-8111-111111111111",
+      role: "customer",
+      isActive: true,
+      createdAt: NOW,
+      updatedAt: NOW,
+      deletedAt: null,
+      ...input
+    }));
+  });
+
+  describe("DELETE /users/me", () => {
+    const walletAddress = "GCNSJNUEJLYRS7FXIWVDUABVBP5PQHCWW6M7IQIBA66C5LCY2RAZ5LBI";
+
+    it("returns 401 with no auth token", async () => {
+      const app = createApp();
+      await request(app).delete("/users/me").expect(401);
+    });
+
+    it("marks the account deleted and returns deletedAt", async () => {
+      findOneMock.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        walletAddress,
+        role: "customer",
+        isActive: true,
+        createdAt: NOW,
+        updatedAt: NOW,
+        deletedAt: null
+      });
+
+      const app = createApp();
+      const token = signToken(walletAddress);
+      const response = await request(app)
+        .delete("/users/me")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(200);
+
+      expect(response.body.walletAddress).toBe(walletAddress);
+      expect(response.body.deletedAt).toBeTruthy();
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({ deletedAt: expect.any(Date) })
+      );
+    });
+
+    it("returns 404 when the account is already soft-deleted", async () => {
+      // findOne is queried with deletedAt: IsNull(), so an already-deleted
+      // account never comes back here — simulating that as "not found".
+      findOneMock.mockResolvedValue(null);
+
+      const app = createApp();
+      const token = signToken(walletAddress);
+      await request(app)
+        .delete("/users/me")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(404);
+    });
+  });
+
+  describe("lookups exclude soft-deleted accounts", () => {
+    const walletAddress = "GCNSJNUEJLYRS7FXIWVDUABVBP5PQHCWW6M7IQIBA66C5LCY2RAZ5LBI";
+
+    it("POST /users/login returns a generic 401 for a soft-deleted wallet", async () => {
+      // The route filters by deletedAt: IsNull(); a soft-deleted user is
+      // therefore never returned to it, which this simulates directly.
+      findOneMock.mockResolvedValue(null);
+
+      const app = createApp();
+      await request(app)
+        .post("/users/login")
+        .send({ walletAddress })
+        .expect(401);
+    });
+
+    it("GET /users/:walletAddress 404s for a soft-deleted wallet", async () => {
+      findOneMock.mockResolvedValue(null);
+
+      const app = createApp();
+      await request(app).get(`/users/${walletAddress}`).expect(404);
+    });
+
+    it("GET /users/me filters by deletedAt: IsNull()", async () => {
+      findOneMock.mockResolvedValue({
+        id: "11111111-1111-4111-8111-111111111111",
+        walletAddress,
+        role: "customer",
+        isActive: true,
+        createdAt: NOW,
+        updatedAt: NOW,
+        deletedAt: null
+      });
+
+      const app = createApp();
+      const token = signToken(walletAddress);
+      await request(app)
+        .get("/users/me")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(200);
+
+      expect(findOneMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ walletAddress })
+        })
+      );
     });
   });
 });

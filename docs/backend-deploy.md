@@ -70,6 +70,13 @@ npm run migration:run
 
 The command reads `DATABASE_URL` plus the same Stellar environment variables used by the backend. CI validates that migrations apply on a clean PostgreSQL database before deployment.
 
+## Stellar Endpoint Security (Issue #1816)
+
+- `HORIZON_URL`, `SOROBAN_RPC_URL`, and `SOROBAN_RPC_BACKUP_URLS` must be valid `https://` URLs in production.
+- HTTP is permitted only for explicit loopback/local development hosts: `localhost`, `127.0.0.1`, or `[::1]`.
+- URL credentials (`user:pass@...`) and unsupported schemes are rejected at startup.
+- If startup fails with an endpoint-validation error, replace remote `http://` values with provider HTTPS URLs (or use loopback only for local dev).
+
 ## Wallet & Payments Admin Controls
 
 `/splits/admin/*` now supports an environment-backed operator control plane for wallet and payout operations.
@@ -78,6 +85,8 @@ The command reads `DATABASE_URL` plus the same Stellar environment variables use
 |---|---|---|
 | `PAYMENTS_ADMIN_API_KEY` | Production: **Yes** | Shared secret required in the `x-admin-api-key` header for all `/splits/admin/*` requests |
 | `PAYMENTS_ADMIN_WRITE_ENABLED` | No (`true` by default) | Emergency switch for admin write routes such as pause/unpause, allowlist changes, and unallocated-withdrawal XDR generation |
+| `OPS_OPERATOR_GRANTS` | Required for `POST /ops/backfill` | Comma-separated `<wallet>:<permission>` grants. Backfill requires `ops:backfill`, e.g. `G...:ops:backfill`. Missing or malformed configuration fails closed with 503 |
+| `OPS_BACKFILL_MAX_LEDGER_WINDOW` | No (`2000`) | Maximum number of ledgers `fromLedger` may look back from the latest observed ledger |
 
 Recommended production configuration:
 
@@ -110,6 +119,16 @@ With that flag set, backend admin reads remain available for diagnostics, while 
 
 The endpoint returns `503` when any component is unavailable so Render/load balancers do not route traffic to an instance with missing config, an unreachable database, an unreachable Soroban RPC, or an invalid/unreachable contract.
 
+The mainnet deploy workflow also runs `scripts/check-mainnet-readiness.mjs`
+after the normal readiness smoke test. It verifies the response JSON contract
+(`status`, non-empty `requestId`, and `env`/`db`/`cache`/`deploy` component
+booleans) and requires `200 ready` in deployment-gate mode. Run the same
+synthetic check manually with:
+
+```bash
+BACKEND_URL=https://api.example.com REQUIRE_READY=true node scripts/check-mainnet-readiness.mjs
+```
+
 ---
 
 ## CORS Configuration
@@ -130,6 +149,12 @@ CORS_ORIGIN=https://splitnaira.vercel.app,https://app.splitnaira.com,https://spl
 ```
 
 If `CORS_ORIGIN` is missing or contains `*` in production the process will refuse to start with a descriptive error.
+
+### Credentials
+
+`Access-Control-Allow-Credentials` is never set (`credentials: false` is passed explicitly to the `cors` middleware in `src/index.ts`). This is intentional, not an oversight: the API authenticates with a bearer token in the `Authorization` header (see `src/middleware/auth-jwt.ts`), never cookies, so the browser has no session cookie to send cross-origin and credentialed CORS is unnecessary attack surface. Do not flip this to `true` without also switching auth to a cookie-based scheme.
+
+The origin allowlist logic lives in `src/config/cors.ts` (`resolveCorsOrigins`) and is exercised directly by `src/__tests__/cors.test.ts`, which covers: an allowed production origin, a disallowed origin, requests with no `Origin` header (non-browser clients), the local development default, and the wildcard-in-production rejection.
 
 ---
 

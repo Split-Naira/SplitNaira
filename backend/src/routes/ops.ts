@@ -2,9 +2,26 @@ import { Router } from "express";
 import { getEnvDiagnostics } from "../config/env.js";
 import { getDataSource } from "../services/database.js";
 import { getCacheStats } from "../services/stellar.js";
-import { getServiceHealth } from "../services/EventListenerService.js";
+import { getLedgerLag, getServiceHealth } from "../services/EventListenerService.js";
 import { createPayoutHistoryService } from "../services/PayoutHistoryService.js";
-import { requireOpsAccess } from "../middleware/ops-auth.js";
+import { withResponseValidation } from "../middleware/validateResponse.js";
+import { authJwtMiddleware } from "../middleware/auth-jwt.js";
+import { requireOperatorPermission } from "../middleware/operator-auth.js";
+import { adminLimiter } from "../middleware/rate-limit.js";
+import { sendErrorResponse } from "../middleware/error.js";
+import {
+  OpsStatusResponseSchema,
+  OpsBackfillResponseSchema,
+  MainnetReadinessResponseSchema,
+} from "../schemas/admin.schemas.js";
+import { getIdempotencyConflictsTotal, getIdempotencyReplaysTotal } from "../services/metrics.js";
+import {
+  auditBackfillRejectionsMiddleware,
+  OpsBackfillRequestSchema,
+  recordOpsBackfillAudit,
+  validateBackfillRange,
+} from "../services/ops-backfill.js";
+import { logger } from "../services/logger.js";
 
 const payoutHistory = createPayoutHistoryService();
 
@@ -47,52 +64,97 @@ export interface MainnetReadinessResponse {
   };
 }
 
-/**
- * POST /ops/backfill
- *
- * Operator-only: triggers a manual payout-history backfill.
- * Requires x-ops-api-key.
- */
-opsRouter.post("/backfill", async (req, res) => {
-  try {
-    const { fromLedger } = req.body;
+opsRouter.post(
+  "/backfill",
+  auditBackfillRejectionsMiddleware,
+  adminLimiter,
+  authJwtMiddleware,
+  requireOperatorPermission("ops:backfill"),
+  withResponseValidation(OpsBackfillResponseSchema, async (req, res) => {
+    const parsedBody = OpsBackfillRequestSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.locals.opsBackfillAuditReason = "invalid_request_body";
+      const flattened = parsedBody.error.flatten();
+      sendErrorResponse(res, 400, "validation_error", "Invalid request payload.", {
+        fieldErrors: flattened.fieldErrors,
+        formErrors: flattened.formErrors,
+      });
+      return;
+    }
 
-    await payoutHistory.backfill(fromLedger);
+    const { fromLedger } = parsedBody.data;
+    const ledgerLag = getLedgerLag() as
+      | { latestLedger?: number | null; lastProcessedLedger?: number | null }
+      | null
+      | undefined;
+    const latestLedger =
+      ledgerLag && typeof ledgerLag === "object"
+        ? ledgerLag.latestLedger ?? ledgerLag.lastProcessedLedger ?? null
+        : null;
+    const range = validateBackfillRange(fromLedger, latestLedger);
+    if (!range.ok) {
+      res.locals.opsBackfillAuditReason = range.error;
+      sendErrorResponse(res, range.status, range.error, range.message, range.details);
+      return;
+    }
 
+    const audited = await recordOpsBackfillAudit(req, res, {
+      outcome: "accepted",
+      fromLedger,
+      reason: "authorized",
+      statusCode: 200,
+    });
+    res.locals.opsBackfillAudited = true;
+    if (!audited) {
+      sendErrorResponse(
+        res,
+        503,
+        "audit_unavailable",
+        "Unable to persist the backfill audit record; backfill was not started.",
+      );
+      return;
+    }
+
+    try {
+      await payoutHistory.backfill(fromLedger);
+
+      res.json({
+        success: true,
+        message: "Backfill completed",
+      });
+    } catch (error) {
+      logger.error("Ops backfill failed", {
+        requestId: res.locals.requestId,
+        errorName: error instanceof Error ? error.name : "unknown",
+      });
+      await recordOpsBackfillAudit(req, res, {
+        outcome: "failure",
+        fromLedger,
+        reason: "backfill_execution_failed",
+        statusCode: 500,
+      });
+      sendErrorResponse(res, 500, "backfill_failed", "Backfill failed.", {}, { success: false });
+    }
+  })
+);
+
+opsRouter.get(
+  "/status",
+  withResponseValidation(OpsStatusResponseSchema, (_req, res) => {
     res.json({
-      success: true,
-      message: "Backfill completed",
+      eventListener: { ...getServiceHealth(), ledgerLag: getLedgerLag() },
+      database: { connected: getDataSource().isInitialized },
+      idempotency: {
+        conflictsTotal: getIdempotencyConflictsTotal(),
+        replaysTotal: getIdempotencyReplaysTotal(),
+      },
     });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-});
+  })
+);
 
-/**
- * GET /ops/status
- *
- * Operator-only: returns event-listener and database diagnostic state.
- * Requires x-ops-api-key.
- */
-opsRouter.get("/status", (_req, res) => {
-  res.json({
-    eventListener: getServiceHealth(),
-    database: { connected: getDataSource().isInitialized },
-  });
-});
-
-/**
- * GET /ops/mainnet-readiness
- *
- * Operator-only: validates environment, database, cache, and production
- * deployment secrets. Returns 503 with a component breakdown when any
- * check fails.
- * Requires x-ops-api-key.
- */
-opsRouter.get("/mainnet-readiness", async (_req, res) => {
+opsRouter.get(
+  "/mainnet-readiness",
+  withResponseValidation(MainnetReadinessResponseSchema, async (_req, res) => {
   const requestId = res.locals.requestId;
   const envDiagnostics = getEnvDiagnostics();
 
@@ -183,4 +245,5 @@ opsRouter.get("/mainnet-readiness", async (_req, res) => {
   }
 
   res.json(response);
-});
+  })
+);

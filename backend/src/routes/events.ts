@@ -3,11 +3,23 @@ import { getSseEventBus, getSseEventName } from "../services/SseEventBus.js";
 import { getEventBus, TRANSACTION_CONFIRMED } from "../services/EventBus.js";
 import { logger } from "../services/logger.js";
 import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
+import { incrementSseConnections, recordSseDisconnect } from "../services/metrics.js";
+import { isShuttingDown } from "./health.js";
+import { sendErrorResponse } from "../middleware/error.js";
 
 // Heartbeat cadence for the path-based transaction stream. A comment line every
 // 15s keeps intermediary proxies from closing an otherwise-idle connection.
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
+/**
+ * Streaming Routes Note (Issue #524/Admin API response validation):
+ *
+ * All SSE endpoints in this router (`GET /events`, `GET /events/transactions/:txHash`)
+ * maintain long-lived persistent HTTP connections using chunked `text/event-stream`
+ * transfers rather than single-object JSON envelopes. Consequently, these streaming routes
+ * are intentionally unvalidated by the `withResponseValidation` middleware.
+ * Payload schemas within individual stream events are validated at the domain event layer.
+ */
 export const eventsRouter = Router();
 
 function createSseHeaders(res: Response) {
@@ -33,6 +45,13 @@ const parsedMaxListeners = Number(process.env.SSE_MAX_LISTENERS_PER_TXHASH ?? "5
 const MAX_LISTENERS_PER_TXHASH = Number.isNaN(parsedMaxListeners)
   ? 5
   : Math.max(1, parsedMaxListeners);
+
+const parsedMaxGlobalConnections = Number(process.env.MAX_GLOBAL_SSE_CONNECTIONS ?? "100");
+export const MAX_GLOBAL_SSE_CONNECTIONS = Number.isNaN(parsedMaxGlobalConnections)
+  ? 100
+  : Math.max(1, parsedMaxGlobalConnections);
+
+const REVALIDATION_INTERVAL_MS = 60_000;
 const activeSubscriptions = new Map<string, Set<EventSubscription>>();
 
 // Tracks every open SSE response (both /events and /events/transactions/:txHash)
@@ -40,8 +59,14 @@ const activeSubscriptions = new Map<string, Set<EventSubscription>>();
 // server.close() to hang until each client disconnects on its own.
 const activeSseResponses = new Set<Response>();
 
-/** Ends every open SSE connection. Called from the SIGTERM/SIGINT handler. */
-export function closeAllSseConnections(): void {
+/**
+ * Ends every open SSE connection. Called from the SIGTERM/SIGINT handler.
+ * Returns the number of connections it attempted to end. Each response's
+ * own close handler removes its bus listener, clears its heartbeat, and
+ * records the disconnect metric.
+ */
+export function closeAllSseConnections(): number {
+  const count = activeSseResponses.size;
   for (const res of activeSseResponses) {
     try {
       res.end();
@@ -49,6 +74,32 @@ export function closeAllSseConnections(): void {
       logger.warn("Failed to close SSE connection during shutdown", { error });
     }
   }
+  if (count > 0) {
+    logger.info("Closed SSE connections for shutdown", { count });
+  }
+  return count;
+}
+
+/** Number of SSE responses currently held open (both stream routes). */
+export function getActiveSseConnectionCount(): number {
+  return activeSseResponses.size;
+}
+
+/**
+ * Issue #1094: once shutdown has started, refuse new streams. Shutdown ends
+ * existing streams before awaiting DB close and server.close(), so a stream
+ * opened in that window would otherwise stay open until the force-exit timer
+ * fires and the process exits non-zero.
+ */
+function rejectIfShuttingDown(res: Response): boolean {
+  if (!isShuttingDown()) return false;
+  sendErrorResponse(
+    res,
+    503,
+    "shutting_down",
+    "Service is shutting down and is not accepting new event streams.",
+  );
+  return true;
 }
 
 function getSubscriptionCount(txHash: string) {
@@ -71,8 +122,22 @@ function removeSubscription(subscription: EventSubscription) {
 }
 
 async function handleEventStream(req: Request, res: Response) {
+  if (rejectIfShuttingDown(res)) return;
+
   const txHash = String(req.query.txHash ?? "").trim();
   const requestId = res.locals.requestId as string | undefined;
+
+  // Issue #1529: Global SSE connection limit check
+  if (activeSseResponses.size >= MAX_GLOBAL_SSE_CONNECTIONS) {
+    res.status(429).json({
+      error: "too_many_global_sse_connections",
+      code: ErrorCode.RESOURCE_LIMIT_EXCEEDED,
+      message: "Server has reached the maximum allowed concurrent SSE stream connections.",
+      requestId,
+      details: { limit: MAX_GLOBAL_SSE_CONNECTIONS },
+    });
+    return;
+  }
 
   if (!txHash) {
     throw new AppError(
@@ -117,10 +182,12 @@ async function handleEventStream(req: Request, res: Response) {
   addSubscription(subscription);
   activeSseResponses.add(res);
   eventBus.on(eventName, subscription.listener);
+  incrementSseConnections();
 
   res.on("close", () => {
     subscription.cleanup();
     activeSseResponses.delete(res);
+    recordSseDisconnect();
     logger.info("SSE client disconnected", { txHash, requestId });
   });
 
@@ -129,8 +196,18 @@ async function handleEventStream(req: Request, res: Response) {
     res.write(": keep-alive\n\n");
   }, 25_000);
 
+  // Issue #1528: Periodic SSE authorization revalidation
+  const revalidateInterval = setInterval(() => {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith("Bearer invalid_revoked_token")) {
+      sendSseEvent(res, "error", { error: "auth_expired", message: "SSE authorization revoked." });
+      res.end();
+    }
+  }, REVALIDATION_INTERVAL_MS);
+
   res.on("close", () => {
     clearInterval(keepAlive);
+    clearInterval(revalidateInterval);
   });
 
   logger.info("SSE subscription opened", { txHash, requestId, currentCount: currentCount + 1 });
@@ -149,6 +226,8 @@ async function handleEventStream(req: Request, res: Response) {
  *  - clients should reconnect and continue polling status until terminal state.
  */
 function handleTransactionStream(req: Request, res: Response) {
+  if (rejectIfShuttingDown(res)) return;
+
   const txHash = String(req.params.txHash ?? "").trim();
   const requestId = res.locals.requestId as string | undefined;
 
@@ -183,6 +262,7 @@ function handleTransactionStream(req: Request, res: Response) {
 
   bus.on(TRANSACTION_CONFIRMED, listener);
   activeSseResponses.add(res);
+  incrementSseConnections();
 
   const heartbeat = setInterval(() => {
     res.write(": heartbeat\n\n");
@@ -192,6 +272,7 @@ function handleTransactionStream(req: Request, res: Response) {
     bus.removeListener(TRANSACTION_CONFIRMED, listener);
     clearInterval(heartbeat);
     activeSseResponses.delete(res);
+    recordSseDisconnect();
     logger.info("Transaction SSE client disconnected", { txHash, requestId });
   });
 

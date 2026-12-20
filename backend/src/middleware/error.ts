@@ -1,8 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
+import { randomUUID } from "crypto";
 import { ZodError } from "zod";
 import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
 import { logger } from "../services/logger.js";
 import { RpcError, RpcTimeoutError } from "../services/stellar.js";
+import { sanitizeInboundRequestId } from "./request-id.js";
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -16,12 +18,59 @@ function formatZodError(err: ZodError) {
   };
 }
 
-export function notFoundHandler(req: Request, res: Response) {
+/**
+ * Issue #1640: stable error envelope for route-local failures.
+ *
+ * Routes that answer a failure themselves (instead of throwing to
+ * `errorHandler`) must still emit the same machine-readable shape:
+ * `{ error, code, message, requestId, details }`. `error` keeps its existing
+ * snake_case value for backwards compatibility and `code` is its stable
+ * UPPER_SNAKE form, so clients can branch on `code` across every route family.
+ * `extra` carries route-specific top-level fields that predate this contract
+ * (e.g. `decision` on a blocked deletion); it can never override the envelope.
+ */
+export function sendErrorResponse(
+  res: Response,
+  status: number,
+  error: string,
+  message: string,
+  details: Record<string, unknown> = {},
+  extra: Record<string, unknown> = {},
+) {
+  const requestId = (res.locals.requestId as string | undefined) ?? randomUUID();
+  res.locals.requestId = requestId;
+  if (typeof res.getHeader === "function" && !res.getHeader("x-request-id")) {
+    res.setHeader("x-request-id", requestId);
+  }
+  return res.status(status).json({
+    ...extra,
+    error,
+    code: error.toUpperCase(),
+    message,
+    requestId,
+    details,
+  });
+}
+
+/**
+ * Issue #1460: stable unknown-route response contract.
+ *
+ * The body is intentionally static. The previous implementation echoed the
+ * request line (`Route not found: ${req.method} ${req.originalUrl}`), which
+ * (a) turned the response into an attacker-controlled reflection surface and
+ * (b) leaked internal routing detail. Clients branch on the machine-readable
+ * `error`/`code` fields, never on the message, so the message is fixed.
+ *
+ * Must stay byte-for-byte in step with docs/runbooks/api-evolution-runbook.md
+ * ("Unknown-route contract").
+ */
+export function notFoundHandler(_req: Request, res: Response) {
+  const requestId = res.locals.requestId ?? randomUUID();
   res.status(404).json({
     error: "not_found",
     code: "NOT_FOUND",
-    message: `Route not found: ${req.method} ${req.originalUrl}`,
-    requestId: res.locals.requestId,
+    message: "The requested resource does not exist.",
+    requestId,
     details: {},
   });
 }
@@ -72,7 +121,21 @@ export function errorHandler(
     return next(err);
   }
 
-  const requestId = res.locals.requestId;
+  // Issue #1032: Every error response must carry a non-empty requestId.
+  // When a parse error fires before the requestId middleware has run,
+  // res.locals.requestId is undefined — generate one so the response is
+  // still correlatable. #1640: in that case honour a safe client-supplied
+  // correlation id (same sanitisation as requestIdMiddleware), so a client can
+  // still match the failure to the request it sent.
+  const requestId =
+    res.locals.requestId ??
+    sanitizeInboundRequestId(req.header?.("x-request-id")) ??
+    sanitizeInboundRequestId(req.header?.("x-correlation-id")) ??
+    randomUUID();
+  res.locals.requestId = requestId;
+  if (!res.getHeader("x-request-id")) {
+    res.setHeader("x-request-id", requestId);
+  }
 
   // Real instanceof check instead of duck-typing on err.name/err.issues —
   // ZodError is a real exported class, so this is both simpler and more
@@ -110,9 +173,76 @@ export function errorHandler(
       // if details existed but had no remediation baked in, remediation
       // was silently dropped. Merge both instead of picking one.
       details: {
-        ...err.details,
+        ...(err.details && typeof err.details === "object" ? err.details : {}),
         ...(err.remediation ? { remediation: err.remediation } : {}),
       },
+    });
+  }
+
+  // Express body-parser malformed-JSON (400) — thrown by express.json()
+  // when the request body contains invalid JSON syntax.  Handle it before
+  // the generic "unhandled error" path so clients always get a predictable
+  // 400 error shape instead of a 500.  (Issue #1028)
+  const parseError = err as { type?: string; status?: number; statusCode?: number; message?: string };
+  if (parseError.type === "entity.parse.failed") {
+    logger.warn("Malformed JSON payload", {
+      requestId,
+      path: req.originalUrl,
+      method: req.method,
+    });
+    return res.status(400).json({
+      error: "invalid_json",
+      code: "INVALID_JSON",
+      message: "Malformed JSON in request body.",
+      requestId,
+      details: {},
+    });
+  }
+
+  // Express body-parser entity-too-large (413) — thrown by express.json()
+  // when the request body exceeds its configured size limit (default 1mb).
+  // Handle it before the generic "unhandled error" path so the correct 413
+  // status is returned instead of an opaque 500. (Issue #840)
+  const entityTooLarge = err as { type?: string; status?: number };
+  if (entityTooLarge.type === "entity.too.large" && entityTooLarge.status === 413) {
+    logger.warn("Request body too large", {
+      requestId,
+      path: req.originalUrl,
+      method: req.method,
+      contentLength: req.headers["content-length"],
+    });
+    return res.status(413).json({
+      error: "payload_too_large",
+      code: "PAYLOAD_TOO_LARGE",
+      message: "Request body exceeds the maximum allowed size (1 MB).",
+      requestId,
+      details: {},
+    });
+  }
+
+  // Issue #1260: PostgreSQL unique-constraint violation (SQLSTATE 23505).
+  // These are thrown by TypeORM when a concurrent INSERT races past an
+  // application-level check and hits the database index.  Map them to 409
+  // so clients and callers get a predictable, machine-readable conflict
+  // signal instead of an opaque 500.
+  //
+  // We match on the stable pg error code rather than message text because
+  // TypeORM wraps the error in its own QueryFailedError and the message
+  // format has varied across versions.
+  const pgError = err as { code?: unknown; message?: string };
+  if (pgError.code === "23505") {
+    logger.warn("Database unique constraint violation", {
+      requestId,
+      path: req.originalUrl,
+      method: req.method,
+      constraint: (err as { constraint?: string }).constraint,
+    });
+    return res.status(409).json({
+      error: "conflict",
+      code: "DUPLICATE_RESOURCE",
+      message: "A resource with this identifier already exists.",
+      requestId,
+      details: {},
     });
   }
 

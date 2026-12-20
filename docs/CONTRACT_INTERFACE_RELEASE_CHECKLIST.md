@@ -9,6 +9,7 @@ Use this checklist for any change that can affect the contract interface artifac
 
 ## 2) Contract and interface source updates
 - [ ] Update Rust contract sources in `contracts/` (`lib.rs`, `events.rs`, `errors.rs`, supporting modules).
+- [ ] Verify storage layout compatibility and migration expectations against [Contract Storage Layout and Migrations](./contract-storage-layout-and-migrations.md).
 - [ ] Run contract quality gates:
   - [ ] `cd contracts && cargo test`
   - [ ] `cd contracts && cargo fmt -- --check`
@@ -63,6 +64,7 @@ Use this checklist for any change that can affect the contract interface artifac
 - [ ] If testnet deploy is part of release: run smoke flow (`scripts/smoke-testnet.mjs`) and capture evidence.
 
 ## 9) PR review checklist
+- [ ] Reviewer compared the interface JSON diff against the worked examples in [Contract Interface Diff Examples](./contract-interface-diff-examples.md).
 - [ ] PR description states whether the change is breaking or non-breaking.
 - [ ] PR description includes generated file diffs and why they changed.
 - [ ] PR description includes commands used for validation.

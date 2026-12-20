@@ -2,6 +2,11 @@
 import { useEffect, useRef } from "react";
 import "./Modal.css";
 import { useFocusTrap } from "./useFocusTrap";
+import {
+  registerModal,
+  restoreFocusAfterClose,
+  type ModalFocusEntry,
+} from "./modalFocus";
 
 type Props = {
   isOpen: boolean;
@@ -19,18 +24,26 @@ export default function Modal({
   closeOnOverlayClick = true,
 }: Props) {
   const modalRef = useRef<HTMLDivElement>(null);
-  const lastFocusedElement = useRef<HTMLElement | null>(null);
+
+  // Save the trigger before the trap moves focus into the dialog, then
+  // restore it on close or unmount. Nested dialogs are tracked in a stack so a
+  // child whose trigger disappeared returns focus to its parent instead of
+  // dropping it on <body> (#1592).
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const entry: ModalFocusEntry = {
+      trigger: document.activeElement as HTMLElement | null,
+      dialog: modalRef.current,
+    };
+    registerModal(entry);
+
+    // Passive cleanup runs after the dialog has left the DOM, so `isConnected`
+    // reliably tells us whether the trigger survived the close.
+    return () => restoreFocusAfterClose(entry);
+  }, [isOpen]);
 
   useFocusTrap(modalRef, isOpen);
-
-  // Save & restore focus
-  useEffect(() => {
-    if (isOpen) {
-      lastFocusedElement.current = document.activeElement as HTMLElement;
-    } else {
-      lastFocusedElement.current?.focus();
-    }
-  }, [isOpen]);
 
   // Escape key handler
   useEffect(() => {
@@ -71,7 +84,7 @@ export default function Modal({
 
         <div className="modal-body">{children}</div>
 
-        <button className="modal-close" onClick={onClose}>
+        <button className="modal-close" onClick={onClose} tabIndex={-1}>
           Close
         </button>
       </div>

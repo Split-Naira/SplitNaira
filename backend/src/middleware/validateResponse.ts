@@ -8,6 +8,18 @@ export type RouteHandler = (
   next: NextFunction,
 ) => Promise<void> | void;
 
+/**
+ * Handler accepted by {@link withResponseValidation}. Route handlers commonly
+ * `return res.status(...).json(...)`; Express ignores that value, so any
+ * return type is accepted here (Issue #1088 — previously every wrapped admin
+ * route failed `tsc` because it returned a `Response`, not `void`).
+ */
+export type ValidatedRouteHandler = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => unknown;
+
 // In-process counter — exposed for tests and metrics endpoints.
 let _validationFailureCount = 0;
 
@@ -32,15 +44,29 @@ export function resetValidationFailureCount(): void {
  *
  * Enable strict mode: set STRICT_RESPONSE_VALIDATION=true
  * Disable in production: set STRICT_RESPONSE_VALIDATION=false (not recommended)
+ *
+ * NOTE on Streaming Routes:
+ * Persistent streaming routes (such as SSE endpoints `GET /events`,
+ * `GET /events/transactions/:txHash`, and Prometheus `GET /metrics`) stream
+ * chunks directly over open connections with `text/event-stream` or `text/plain`
+ * content types. These are intentionally exempt from `withResponseValidation`
+ * single-payload JSON checking.
  */
 export function withResponseValidation<T>(
   schema: z.ZodType<T>,
-  handler: RouteHandler,
+  handler: ValidatedRouteHandler,
 ): RouteHandler {
   return async (req, res, next) => {
     const originalJson = res.json.bind(res);
 
     res.json = (body: unknown) => {
+      // Bypasses schema validation for error responses (4xx, 5xx), which follow
+      // their own standardized error envelope schemas and should not trigger false
+      // mismatches against success schemas.
+      if (res.statusCode >= 400) {
+        return originalJson(body);
+      }
+
       const result = schema.safeParse(body);
 
       if (!result.success) {
@@ -71,7 +97,7 @@ export function withResponseValidation<T>(
       return originalJson(body);
     };
 
-    return handler(req, res, next);
+    await handler(req, res, next);
   };
 }
 

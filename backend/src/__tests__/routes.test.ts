@@ -5,8 +5,11 @@ import { checkSorobanReachability } from "../services/stellar.js";
 import { clearEnvCache } from "../config/env.js";
 import { markStartupComplete, resetStartupComplete } from "../routes/health.js";
 
-vi.mock("@stellar/stellar-sdk", () => {
+vi.mock("@stellar/stellar-sdk", async (importOriginal) => {
+  const { StrKey } = await importOriginal<typeof import("@stellar/stellar-sdk")>();
   return {
+    // Real StrKey: env and address validation depend on its checksum logic.
+    StrKey,
     Address: {
       fromString: vi.fn((address) => ({
         toScVal: () => ({ address }),
@@ -14,20 +17,20 @@ vi.mock("@stellar/stellar-sdk", () => {
       }))
     },
     BASE_FEE: "100",
-    Contract: vi.fn().mockImplementation(() => ({
+    Contract: vi.fn().mockImplementation(function () { return {
       call: vi.fn().mockReturnValue({})
-    })),
-    TransactionBuilder: vi.fn().mockImplementation(() => ({
+    }; }),
+    TransactionBuilder: vi.fn().mockImplementation(function () { return {
       addOperation: vi.fn().mockReturnThis(),
       setTimeout: vi.fn().mockReturnThis(),
       build: vi.fn().mockReturnValue({
         toXDR: () => "test_xdr"
       })
-    })),
+    }; }),
     nativeToScVal: vi.fn((val) => ({ val })),
     scValToNative: vi.fn((val) => val),
     rpc: {
-      Server: vi.fn().mockImplementation(() => ({
+      Server: vi.fn().mockImplementation(function () { return {
         getAccount: vi.fn().mockResolvedValue({
           accountId: () => "GD5T6IPRNCKFOHQ3STZ5BTEYI5V6U5U6U5U6U5U6U5U6U5U6U5U6U5U6",
           sequenceNumber: () => "1",
@@ -39,7 +42,7 @@ vi.mock("@stellar/stellar-sdk", () => {
           sequence: "1",
           fee: "100"
         })
-      }))
+      }; })
     },
     xdr: {
       ScVal: {
@@ -58,7 +61,7 @@ vi.mock("../services/stellar.js", async (importOriginal) => {
       horizonUrl: "http://horizon",
       sorobanRpcUrl: "http://rpc",
       networkPassphrase: "test",
-      contractId: "CBLASIRZ7CUKC7S5IS3VSNMQGKZ5FTRWLHZZXH7H4YG6ZLRFPJF5H2LR",
+      contractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
       simulatorAccount: "test_account"
     })),
     getStellarRpcServer: vi.fn(() => ({
@@ -106,7 +109,7 @@ describe("Route Integration Tests", () => {
   beforeAll(() => {
     process.env.DATABASE_URL = "https://example.com/postgres";
     process.env.SIMULATOR_ACCOUNT = "GD5T6IPRNCKFOHQ3STZ5BTEYI5V6U5U6U5U6U5U6U5U6U5U6U5U6U5U6";
-    process.env.CONTRACT_ID = "CBLASIRZ7CUKC7S5IS3VSNMQGKZ5FTRWLHZZXH7H4YG6ZLRFPJF5H2LR";
+    process.env.CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
     process.env.HORIZON_URL = "https://horizon-testnet.stellar.org";
     process.env.SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
     process.env.SOROBAN_NETWORK_PASSPHRASE = "test";
@@ -149,7 +152,7 @@ describe("Route Integration Tests", () => {
       expect(res.body.status).toBe("ready");
       expect(res.body.components).toBeDefined();
       expect(res.body.components.env.ok).toBe(true);
-      expect(res.body.components.db.ok).toBe(true);
+      expect(res.body.components.db.status).toBe("up");
     });
   });
 
@@ -206,7 +209,7 @@ describe("Route Integration Tests", () => {
 
       expect(res.status).toBe(503);
       expect(res.body.error).toBe("rpc_unavailable");
-      expect(res.body.components.rpc.ok).toBe(false);
+      expect(res.body.components.rpc.status).toBe("down");
     });
 
     it("should return 503 when contract simulation fails", async () => {
@@ -219,7 +222,7 @@ describe("Route Integration Tests", () => {
 
       expect(res.status).toBe(503);
       expect(res.body.error).toBe("contract_unreachable");
-      expect(res.body.components.contract.ok).toBe(false);
+      expect(res.body.components.contract.status).toBe("down");
     });
   });
 
@@ -257,7 +260,10 @@ describe("Route Integration Tests", () => {
       expect(res.body.status).toBe("ready");
       expect(res.body.components.env.ok).toBe(true);
       expect(res.body.components.db.ok).toBe(true);
+      expect(res.body.components.cache.ok).toBe(true);
       expect(res.body.components.deploy.ok).toBe(true);
+      expect(typeof res.body.requestId).toBe("string");
+      expect(res.body.requestId.length).toBeGreaterThan(0);
     });
 
     it("should return 503 when production secrets are missing in production", async () => {

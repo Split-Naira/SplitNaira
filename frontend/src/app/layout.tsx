@@ -10,13 +10,13 @@ import { LoadingBar } from "@/components/LoadingBar";
 
 const dmSans = DM_Sans({
   subsets: ["latin"],
-  variable: "--font-sans",
+  variable: "--font-sans-family",
   display: "swap",
 });
 
 const syne = Syne({
   subsets: ["latin"],
-  variable: "--font-display",
+  variable: "--font-display-family",
   display: "swap",
 });
 
@@ -37,7 +37,7 @@ export default async function RootLayout({
   const locale = await getLocale();
 
   return (
-    <html lang={locale}>
+    <html lang={locale} suppressHydrationWarning>
       <body className={`${dmSans.variable} ${syne.variable} antialiased`}>
         <LoadingBar />
         <AppErrorBoundary>

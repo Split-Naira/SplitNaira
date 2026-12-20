@@ -1,3 +1,4 @@
+import { searchProjects, type ProjectSearchResult } from "./project-search.js";
 import { z } from "zod";
 import {
   Address,
@@ -6,8 +7,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
-  xdr,
-  rpc
+  xdr
 } from "@stellar/stellar-sdk";
 
 import {
@@ -15,14 +15,20 @@ import {
   getStellarRpcServer,
   RequestValidationError,
   executeWithRetry,
-  getCached,
-  setCached,
+  getCachedOrFetch,
+  invalidateCache,
   type UnsignedTxResponse
 } from "./stellar.js";
+import { assertProjectNotExpired, getProjectExpiration } from "./project-expiration.js";
+import { logger } from "./logger.js";
+
+import { AppError, ErrorCode, ErrorType } from "../lib/errors.js";
 
 import {
   createSplitSchema
 } from "../schemas/splits.js";
+import { contractBoolSchema, stroopAmountSchema } from "../schemas/stellar-rpc.schemas.js";
+import { decodeContractValue, readSimulationRetval } from "./rpc-response-validation.js";
 
 import {
   buildCreateProjectContractArgs,
@@ -45,7 +51,7 @@ export function decodeCursor(cursor: string): number {
   const decoded = Buffer.from(cursor, "base64").toString("utf8");
   const num = Number(decoded);
   if (!Number.isInteger(num) || num < 0) {
-    throw new Error("Invalid cursor");
+    throw new RequestValidationError("Invalid cursor");
   }
   return num;
 }
@@ -73,7 +79,7 @@ export async function buildUnsignedContractCall(input: {
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.sourceAddress));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.sourceAddress), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError(`${input.sourceRoleLabel} account not found on selected network`);
   }
@@ -87,7 +93,7 @@ export async function buildUnsignedContractCall(input: {
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
 
   return {
     xdr: preparedTx.toXDR(),
@@ -105,12 +111,28 @@ export async function buildUnsignedContractCall(input: {
 export async function buildCreateProjectUnsignedXdr(
   input: z.infer<typeof createSplitSchema>
 ) {
+  const existingProject = await simulateReadOnlyContractCall(
+    "project_exists",
+    [nativeToScVal(input.projectId, { type: "symbol" })],
+  );
+  if (
+    existingProject &&
+    decodeContractValue("simulateTransaction:project_exists", contractBoolSchema, existingProject)
+  ) {
+    throw new AppError(
+      ErrorType.CONFLICT,
+      ErrorCode.PROJECT_EXISTS,
+      `Project ID "${input.projectId}" already exists on-chain. Choose a unique project ID and try again.`,
+      { message: "Choose a unique project ID and retry.", action: "Change Project ID" },
+    );
+  }
+
   const config = loadStellarConfig();
   const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("owner account not found on selected network");
   }
@@ -134,7 +156,7 @@ export async function buildCreateProjectUnsignedXdr(
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
 
   return {
     xdr: preparedTx.toXDR(),
@@ -173,46 +195,41 @@ export async function simulateReadOnlyContractCall(
     .build();
 
   const simulated = await server.simulateTransaction(tx);
-  return "result" in simulated ? simulated.result?.retval : undefined;
+  return readSimulationRetval(method, simulated);
 }
 
 export async function fetchProjectsFromContract(start: number, limit: number) {
   const cacheKey = `list_projects:${start}:${limit}`;
-  const cached = getCached<unknown[]>(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
+  return getCachedOrFetch<unknown[]>(cacheKey, async () => {
+    const config = loadStellarConfig();
+    const server = getStellarRpcServer();
 
-  const config = loadStellarConfig();
-  const server = getStellarRpcServer();
+    let sourceAccount;
+    try {
+      sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount), { operation: "getAccount" });
+    } catch {
+      throw new RequestValidationError("simulator account not found on selected network");
+    }
 
-  let sourceAccount;
-  try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount));
-  } catch {
-    throw new RequestValidationError("simulator account not found on selected network");
-  }
+    const contract = new Contract(config.contractId);
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: config.networkPassphrase
+    })
+      .addOperation(
+        contract.call("list_projects", xdr.ScVal.scvU32(start), xdr.ScVal.scvU32(limit))
+      )
+      .setTimeout(300)
+      .build();
 
-  const contract = new Contract(config.contractId);
-  const tx = new TransactionBuilder(sourceAccount, {
-    fee: BASE_FEE,
-    networkPassphrase: config.networkPassphrase
-  })
-    .addOperation(
-      contract.call("list_projects", xdr.ScVal.scvU32(start), xdr.ScVal.scvU32(limit))
-    )
-    .setTimeout(300)
-    .build();
+    const simulated = await executeWithRetry(() => server.simulateTransaction(tx), { operation: "simulateTransaction" });
+    const retval = readSimulationRetval("list_projects", simulated);
+    if (!retval) {
+      return [];
+    }
 
-  const simulated = await executeWithRetry(() => server.simulateTransaction(tx));
-  const retval = "result" in simulated ? simulated.result?.retval : undefined;
-  if (!retval) {
-    return [];
-  }
-
-  const result = scValToNative(retval) as unknown[];
-  setCached(cacheKey, result);
-  return result;
+    return scValToNative(retval) as unknown[];
+  });
 }
 
 export async function listProjects(
@@ -224,93 +241,135 @@ export async function listProjects(
   if (!search && !type) {
     return fetchProjectsFromContract(start, limit);
   }
+  return (await searchProjectsPage(start, limit, search, type)).items;
+}
 
-  const maxFetch = 1000;
-  const allProjects = await fetchProjectsFromContract(0, maxFetch);
-
-  let filtered: unknown[] = allProjects;
-  if (search) {
-    const q = search.toLowerCase();
-    filtered = filtered.filter((p) => {
-      const row = p as Record<string, unknown>;
-      return (
-        String(row.title ?? "").toLowerCase().includes(q) ||
-        String(row.projectId ?? "").toLowerCase().includes(q)
-      );
-    });
-  }
-  if (type) {
-    const t = type.toLowerCase();
-    filtered = filtered.filter((p) => {
-      const row = p as Record<string, unknown>;
-      return String(row.projectType ?? "").toLowerCase() === t;
-    });
-  }
-
-  return filtered.slice(start, start + limit);
+/**
+ * Server-side search across the whole project index (#1751). Returns the
+ * requested slice of matches plus the total number of matches, so the API can
+ * report `total`/`hasMore` for the active query rather than for all projects.
+ */
+export async function searchProjectsPage(
+  start: number,
+  limit: number,
+  search?: string,
+  type?: string,
+): Promise<ProjectSearchResult> {
+  return searchProjects((s, l) => fetchProjectsFromContract(s, l), { start, limit, search, type });
 }
 
 export async function fetchProjectById(projectId: string) {
   const cacheKey = `project:${projectId}`;
-  const cached = getCached<unknown>(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
+  const project = await getCachedOrFetch<unknown>(cacheKey, async () => {
+    const config = loadStellarConfig();
+    const server = getStellarRpcServer();
 
-  const config = loadStellarConfig();
-  const server = getStellarRpcServer();
+    let sourceAccount;
+    try {
+      sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount), { operation: "getAccount" });
+    } catch {
+      throw new RequestValidationError("simulator account not found on selected network");
+    }
 
-  let sourceAccount;
+    const contract = new Contract(config.contractId);
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: config.networkPassphrase
+    })
+      .addOperation(contract.call("get_project", nativeToScVal(projectId, { type: "symbol" })))
+      .setTimeout(300)
+      .build();
+
+    const simulated = await executeWithRetry(() => server.simulateTransaction(tx), { operation: "simulateTransaction" });
+    const retval = readSimulationRetval("get_project", simulated);
+    if (!retval) {
+      return null;
+    }
+
+    const balanceRetval = await simulateReadOnlyContractCall(
+      "get_balance",
+      [nativeToScVal(projectId, { type: "symbol" })]
+    );
+    const balance = balanceRetval
+      ? decodeContractValue("simulateTransaction:get_balance", stroopAmountSchema, balanceRetval).toString()
+      : "0";
+    const project = scValToNative(retval) as unknown;
+    return project !== null && project !== undefined
+      ? {
+          ...(project as Record<string, unknown>),
+          balance,
+        }
+      : null;
+  });
+  if (project === null || project === undefined || typeof project !== "object") return project;
+  // Expiration is off-chain metadata. A database outage must not hide the
+  // on-chain project, so reads degrade to "unknown"; writes still enforce
+  // expiry through assertProjectNotExpired, which fails closed.
+  let expiresAt: string | null = null;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount));
-  } catch {
-    throw new RequestValidationError("simulator account not found on selected network");
+    expiresAt = (await getProjectExpiration(projectId))?.expiresAt ?? null;
+  } catch (error) {
+    logger.warn("Project expiration unavailable", { projectId, error });
   }
+  return { ...(project as Record<string, unknown>), expiresAt };
+}
 
-  const contract = new Contract(config.contractId);
-  const tx = new TransactionBuilder(sourceAccount, {
-    fee: BASE_FEE,
-    networkPassphrase: config.networkPassphrase
-  })
-    .addOperation(contract.call("get_project", nativeToScVal(projectId, { type: "symbol" })))
-    .setTimeout(300)
-    .build();
+/**
+ * Issue #1092: ownership validation before every owner-gated split mutation.
+ *
+ * `lock_project`, `update_collaborators`, and `update_metadata` all require
+ * the on-chain project owner's signature, and the contract rejects anyone
+ * else with `SplitError::Unauthorized` (#3). Without this check the API
+ * happily built an unsigned XDR for any `owner` in the request body, so a
+ * wrong wallet only found out after signing and submitting. We now compare
+ * the claimed owner against on-chain state before building the transaction.
+ *
+ * The contract remains the source of truth; this is a fail-fast guard.
+ * Ownership can be transferred on-chain, so a mismatch against the read
+ * cache is re-checked against a fresh read before we reject.
+ *
+ * @throws AppError NOT_FOUND (404) when the project does not exist.
+ * @throws AppError AUTH/UNAUTHORIZED (401) when `owner` is not the project owner.
+ */
+export async function assertProjectOwner(projectId: string, owner: string): Promise<void> {
+  const readOwner = async () => {
+    const project = await fetchProjectById(projectId);
+    if (!project) {
+      throw new AppError(
+        ErrorType.CONTRACT,
+        ErrorCode.NOT_FOUND,
+        `Split project ${projectId} not found.`,
+        { message: "The requested project does not exist on the network.", action: "Verify ID" }
+      );
+    }
+    const onChainOwner = (project as Record<string, unknown>).owner;
+    return typeof onChainOwner === "string" ? onChainOwner : String(onChainOwner ?? "");
+  };
 
-  const simulated = await executeWithRetry(() => server.simulateTransaction(tx));
-  const retval = "result" in simulated ? simulated.result?.retval : undefined;
-  if (!retval) {
-    return null;
-  }
+  if ((await readOwner()) === owner) return;
 
-  const project = scValToNative(retval) as unknown;
-  const result =
-  project !== null && project !== undefined
-    ? {
-        ...(project as Record<string, unknown>),
-        balance,
-      }
-    : null;
-  if (result !== null) {
-    setCached(cacheKey, result);
-  }
-  const balanceRetval = await simulateReadOnlyContractCall(
-  "get_balance",
-  [nativeToScVal(projectId, { type: "symbol" })]
-);
+  // Cached state may predate an ownership transfer — re-read once.
+  invalidateCache(`project:${projectId}`);
+  if ((await readOwner()) === owner) return;
 
-const balance = balanceRetval
-  ? String(scValToNative(balanceRetval))
-  : "0";
-  return result;
+  throw new AppError(
+    ErrorType.AUTH,
+    ErrorCode.UNAUTHORIZED,
+    "Caller is not the project owner",
+    { message: "Only the project owner can perform this action.", action: "Switch Wallet" }
+  );
 }
 
 export async function buildLockProjectUnsignedXdr(input: LockProjectRequest) {
+  await assertProjectNotExpired(input.projectId);
+  await assertProjectOwner(input.projectId, input.owner);
+
   const config = loadStellarConfig();
   const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("owner account not found on selected network");
   }
@@ -333,7 +392,7 @@ export async function buildLockProjectUnsignedXdr(input: LockProjectRequest) {
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -348,6 +407,7 @@ export async function buildLockProjectUnsignedXdr(input: LockProjectRequest) {
 }
 
 export async function buildDepositUnsignedXdr(input: DepositRequest) {
+  await assertProjectNotExpired(input.projectId);
   const project = await fetchProjectById(input.projectId);
   if (!project) {
     throw new RequestValidationError("Project not found");
@@ -362,7 +422,7 @@ export async function buildDepositUnsignedXdr(input: DepositRequest) {
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.from));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.from), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("from account not found on selected network");
   }
@@ -385,7 +445,7 @@ export async function buildDepositUnsignedXdr(input: DepositRequest) {
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -402,12 +462,15 @@ export async function buildDepositUnsignedXdr(input: DepositRequest) {
 export async function buildUpdateCollaboratorsUnsignedXdr(
   input: UpdateCollaboratorsRequest
 ) {
+  await assertProjectNotExpired(input.projectId);
+  await assertProjectOwner(input.projectId, input.owner);
+
   const config = loadStellarConfig();
   const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("owner account not found on selected network");
   }
@@ -430,7 +493,7 @@ export async function buildUpdateCollaboratorsUnsignedXdr(
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -450,12 +513,15 @@ export async function buildUpdateMetadataUnsignedXdr(input: {
   title: string;
   projectType: string;
 }) {
+  await assertProjectNotExpired(input.projectId);
+  await assertProjectOwner(input.projectId, input.owner);
+
   const config = loadStellarConfig();
-  const server = new rpc.Server(config.sorobanRpcUrl, { allowHttp: true });
+  const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.owner), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("owner account not found on selected network");
   }
@@ -484,7 +550,7 @@ export async function buildUpdateMetadataUnsignedXdr(input: {
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -508,7 +574,7 @@ export async function buildPauseDistributionsUnsignedXdr(input: PauseDistributio
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("admin account not found on selected network");
   }
@@ -523,7 +589,7 @@ export async function buildPauseDistributionsUnsignedXdr(input: PauseDistributio
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -543,7 +609,7 @@ export async function buildUnpauseDistributionsUnsignedXdr(input: PauseDistribut
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("admin account not found on selected network");
   }
@@ -558,7 +624,7 @@ export async function buildUnpauseDistributionsUnsignedXdr(input: PauseDistribut
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -610,19 +676,20 @@ export interface WithdrawUnallocatedRequest {
 }
 
 export async function buildWithdrawUnallocatedUnsignedXdr(input: WithdrawUnallocatedRequest) {
+  // Parse before any RPC call so malformed addresses fail fast as 400s.
+  const adminAddress = parseStellarAddress(input.admin, "admin address");
+  const tokenAddress = parseStellarAddress(input.token, "token address");
+  const toAddress = parseStellarAddress(input.to, "destination address");
+
   const config = loadStellarConfig();
   const server = getStellarRpcServer();
 
   let sourceAccount;
   try {
-    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin));
+    sourceAccount = await executeWithRetry(() => server.getAccount(input.admin), { operation: "getAccount" });
   } catch {
     throw new RequestValidationError("admin account not found on selected network");
   }
-
-  const adminAddress = Address.fromString(input.admin);
-  const tokenAddress = Address.fromString(input.token);
-  const toAddress = Address.fromString(input.to);
 
   const contract = new Contract(config.contractId);
   const tx = new TransactionBuilder(sourceAccount, {
@@ -641,7 +708,7 @@ export async function buildWithdrawUnallocatedUnsignedXdr(input: WithdrawUnalloc
     .setTimeout(300)
     .build();
 
-  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx));
+  const preparedTx = await executeWithRetry(() => server.prepareTransaction(tx), { operation: "prepareTransaction" });
   return {
     xdr: preparedTx.toXDR(),
     metadata: {
@@ -678,6 +745,7 @@ export interface ClaimRequest {
  * current project balance at their own cadence.
  */
 export async function buildClaimUnsignedXdr(input: ClaimRequest) {
+  await assertProjectNotExpired(input.projectId);
   const { parseStellarAddress } = await import("./contract-helpers.js");
   parseStellarAddress(input.claimer, "claimer address");
 

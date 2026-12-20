@@ -6,11 +6,9 @@ Royalty splitting for Nigeria's creative economy, powered by Stellar and Soroban
 [![Built on Stellar](https://img.shields.io/badge/Built%20on-Stellar-7B61FF)](https://stellar.org)
 [![Soroban](https://img.shields.io/badge/Smart%20Contracts-Soroban-blueviolet)](https://soroban.stellar.org)
 [![Wave Program](https://img.shields.io/badge/Stellar-Wave%20Program-blue)](https://drips.network/wave/stellar)
-
 ## Status
-
 SplitNaira is in active development. This repo currently contains:
-
+..
 - `contracts/` Soroban smart contract and tests
 - `frontend/` Next.js + Tailwind scaffold
 - `backend/` Express API scaffold
@@ -28,17 +26,23 @@ SplitNaira is in active development. This repo currently contains:
 ### Option 1: Docker Compose (Recommended for demos and pre-deployment checks)
 
 ```bash
-# Copy the environment template
+# Copy the environment template, then set CONTRACT_ID and SIMULATOR_ACCOUNT.
+# The backend will not start without them, and the frontend waits for it.
 cp .env.compose.example .env.local
 
 # Start the entire stack (Postgres + Backend + Frontend)
-docker compose up
+docker compose --env-file .env.local up --build
 
 # Access the services:
-# - Frontend: http://localhost:3000
+# - Website:     http://localhost:3000            (redirects to /en)
+# - Application: http://localhost:3000/en/app
 # - Backend API: http://localhost:3001
-# - API Docs: http://localhost:3001/api/docs
+# - API Docs:    http://localhost:3001/api/docs
 ```
+
+> The repository does not record a live contract deployment
+> (`contracts/deployments.json` is a placeholder). Deploy the contract to
+> testnet first — see [Contract Setup](./docs/SOROBAN_SETUP.md) — and use its ID.
 
 ### Option 2: Local Development
 
@@ -84,6 +88,7 @@ Use npm scripts from the root to run commands across all projects:
 | `npm run test:contracts` | Run contract tests |
 | `npm run lint` | Lint all projects |
 | `npm run clean` | Clean build artifacts |
+| `npm run migration:dry-run` | Recreate a dedicated local database and verify all backend migrations |
 
 ### Docker Compose
 
@@ -144,6 +149,44 @@ docker compose --env-file .env.local up
 For production wallet and payment operations, configure `PAYMENTS_ADMIN_API_KEY` on the backend before exposing `/splits/admin/*`. If payout-impacting admin actions need to be frozen during an incident or rollback, set `PAYMENTS_ADMIN_WRITE_ENABLED=false` and redeploy or restart the backend with the updated environment.
 
 ### Individual Project Commands
+
+### Workspace-specific command reference
+
+Run these commands from the repository root. npm workspace commands use the
+workspace path (`-w frontend` or `-w backend`) so that they work without
+changing directories.
+
+| Workspace | Command | Purpose |
+|-----------|---------|---------|
+| Frontend | `npm run dev -w frontend` | Start the Next.js development server. |
+| Frontend | `npm run build -w frontend` | Create the production frontend build. |
+| Frontend | `npm run start -w frontend` | Serve the built frontend. |
+| Frontend | `npm run lint -w frontend` | Lint frontend source with zero warnings allowed. |
+| Frontend | `npm run test -w frontend` | Run frontend Vitest tests. |
+| Frontend | `npm run check:i18n -w frontend` | Verify every locale has the same message keys as English. |
+| Backend | `npm run dev -w backend` | Start the API in watch mode. |
+| Backend | `npm run build -w backend` | Type-check and build the API. |
+| Backend | `npm run start -w backend` | Start the built API. |
+| Backend | `npm run lint -w backend` | Lint backend source. |
+| Backend | `npm run format:check -w backend` | Check backend TypeScript formatting without writing files. |
+| Backend | `npm run test -w backend` | Run the backend Vitest suite. |
+| Backend | `npm run test:compat -w backend` | Run split-route compatibility tests only. |
+| Backend | `npm run test:integration -w backend` | Run the testnet integration suite. |
+| Backend | `npm run test:shutdown -w backend` | Run graceful-shutdown integration tests. |
+| Backend | `npm run deps:check -w backend` | Validate the backend dependency tree without optional packages. |
+| Backend | `npm run generate:openapi -w backend` | Regenerate the backend OpenAPI output. |
+| Backend | `npm run validate:deploy-config -w backend` | Validate backend deployment configuration. |
+| Backend | `npm run migration:run -w backend` | Apply pending migrations to the configured `DATABASE_URL`. |
+| Backend | `npm run migration:revert -w backend` | Revert the most recently applied migration on the configured `DATABASE_URL`. |
+| Backend | `npm run migration:dry-run -w backend` | Recreate and migrate a dedicated dry-run database; see the [migration runbook](./docs/runbooks/local-postgres-migration-dry-run.md). |
+| Contracts | `npm run generate:contract-interface` | Generate the contract interface JSON. |
+| Contracts | `npm run generate:contract-types` | Generate the contract interface and backend TypeScript types. |
+| Contracts | `cd contracts && cargo build` | Build the Soroban contract. |
+| Contracts | `cd contracts && cargo test` | Run contract tests. |
+
+`migration:run` and `migration:revert` act on the database configured in
+`backend/.env`; use them only with the intended environment. The dry-run
+command has a separate, destructive-but-isolated database target.
 
 #### Frontend
 
@@ -236,9 +279,40 @@ Use it as a pre-deployment gate during release and rollback planning.
 
 ```bash
 npm install
-npm run verify:env
+cp backend/.env.example backend/.env      # fill in CONTRACT_ID, SIMULATOR_ACCOUNT, DATABASE_URL
+cp frontend/.env.example frontend/.env.local
 npm run dev
 ```
+
+The backend validates its environment at startup and prints every missing or
+invalid variable. `CONTRACT_ID` is checked against its StrKey checksum, so a
+mistyped ID fails fast instead of on the first RPC call.
+
+### Application routes
+
+| Route | What it is |
+|-------|------------|
+| `/{locale}` | Public website (`en`, `fr`) |
+| `/{locale}/app` | Wallet-connected application: dashboard, create, manage & distribute, projects |
+| `/{locale}/dashboard/settings` | Account settings |
+| `/{locale}/receipts/{txHash}` | Printable transaction receipt |
+
+### Amounts and precision
+
+Token amounts are handled as integers of stroops (1 token = 10,000,000
+stroops). The frontend parses user input with `bigint`
+(`frontend/src/lib/amounts.ts`) and the backend stores amounts as validated
+decimal strings (`backend/src/lib/decimal-amounts.ts`); floating-point maths is
+never used to compute what is sent on-chain. The payout preview mirrors the
+contract rule: each collaborator receives `floor(balance × bps / 10000)` and the
+last collaborator receives the remainder.
+
+### Transaction states
+
+Every wallet-signed action resolves only after the network confirms it. A
+transaction whose outcome is unknown (poll timeout or malformed RPC response)
+is shown as unconfirmed, and the same action stays blocked until "Check status"
+finds a final result, so a retry cannot pay twice.
 
 ## Code Quality
 
@@ -250,22 +324,46 @@ npm run test
 ## Bundle Analysis
 
 ```bash
-npm run analyze
+npm run analyze:bundle -w frontend
 ```
+
+## Known limitations
+
+- **No recorded deployment.** `contracts/deployments.json` is a placeholder;
+  deploy the contract and set `CONTRACT_ID` yourself.
+- **Token presets.** The token picker only lists the native XLM asset contract
+  for each network (derived, verifiable IDs). Add issued assets such as USDC
+  only after verifying their contract ID.
+- **Project edit history records intent.** `project_edit_history` rows for
+  lock, metadata and collaborator changes are written when the unsigned
+  transaction is prepared, not when it confirms on-chain.
+- **Off-chain ownership transfer is advisory.** `POST /collaboration/projects/:id/transfer-ownership`
+  re-syncs the owner from chain and does not submit the contract's
+  `transfer_project_ownership`; the on-chain owner remains authoritative.
+- **Light theme.** The interface ships a single dark theme.
+- **Windows paths containing `&`.** npm's `.cmd` shims break when the checkout
+  path contains `&`. Install with `npm ci --ignore-scripts` and invoke tools
+  with `node node_modules/<tool>/...`, or use a path without `&`.
 
 ## Documentation
 
+- [Architecture Overview](./docs/ARCHITECTURE.md)
+- [Split Lifecycle Architecture](./docs/split-lifecycle-architecture.md)
 - [Deployment Runbook](./docs/deployment.md)
 - [Operational Runbooks](./docs/runbooks/README.md) (contracts, CI/CD, ops, frontend)
+- [Local Postgres Migration Dry-Run](./docs/runbooks/local-postgres-migration-dry-run.md)
+- [Windows npm Dependency Installation](./docs/contributors/windows-setup-guide.md)
 - [Contributing Guide](./CONTRIBUTING.md)
 - [Contract Setup](./docs/SOROBAN_SETUP.md)
 - [Contract Release & Upgrade](./docs/contract-release-and-upgrade-runbook.md)
 - [Backend CD](./docs/backend-deploy.md)
+- [Stellar RPC Response Validation](./docs/stellar-rpc-response-validation.md)
 - [API Docs](./docs/openapi.json)
 - [Mainnet Launch Runbook](./docs/runbooks/mainnet-launch.md)
 - [User Onboarding Runbook](./docs/runbooks/user-onboarding.md)
 - [API Evolution Runbook](./docs/runbooks/api-evolution.md)
 - [Stuck Payouts Incident Response Runbook](./docs/runbooks/stuck-payouts.md)
+- [Data Deletion and Account Closure](./docs/data-deletion-and-account-closure.md)
 - [Changelog](./CHANGELOG.md)
 
 ## Release Versioning
@@ -279,21 +377,28 @@ SplitNaira uses `v0.x.y` git tags for release traceability. A tag identifies the
 - `CONTRACT_ID` is the deployed contract address for the target network; it is recorded separately from the repo release tag.
 - Keep `CHANGELOG.md` up to date before tagging a release so GitHub Releases reflect the correct notes.
 
-## Notes
 
-The release tag maps source, artifact, and deployment metadata together. When deploying a tagged release, ensure the contract WASM and the runtime environment are built from the same tag.
+## Local Migration Dry-Run
 
-### Data integrity & release ops
+Use the [local Postgres migration dry-run runbook](./docs/runbooks/local-postgres-migration-dry-run.md)
+to configure an isolated database safely before running `npm run migration:dry-run`.
 
-```bash
-npm run verify:data-integrity   # contract interface + generated types in sync
-```
+## Grant Readiness
+
+SplitNaira is built for royalty splitting in Nigeria's creative economy and is structured to be reviewable by grant programs.
+
+- Transparent on-chain split logic on Stellar Soroban.
+- Wallet-enabled frontend and API backend for a production workflow.
+- Contract, backend, and frontend tests wired into CI/CD.
+- Deployment and rollback runbooks already documented.
+
+See [GrantFox brief](./docs/grantfox-brief.md) for the application-ready summary.
 
 ## CI/CD Pipelines
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| `ci.yml` | push/PR to `main` | Full suite: data-integrity, frontend, backend, contracts, security audit |
+| `ci.yml` | push/PR to `main` | Full suite: data integrity, frontend, backend, contracts, security audit |
 | `backend-deploy.yml` | CI success on `main` / manual | Deploy backend to staging or production via Render |
 | `mainnet-deploy.yml` | Manual only | Production mainnet deploy with pre-flight validation gate |
 | `user-onboarding-ci.yml` | push/PR touching onboarding files | Validate register/login/profile routes end-to-end |
@@ -302,31 +407,6 @@ npm run verify:data-integrity   # contract interface + generated types in sync
 | `contract-testnet-deploy.yml` | push to `main` (contracts path) | Deploy Soroban contract to testnet |
 | `smoke-testnet.yml` | Manual | Post-deploy smoke test on testnet |
 | `dependency-audit.yml` | Weekly / manual | `npm audit` for high-severity vulnerabilities |
-
-## Mainnet launch readiness
-
-- `mainnet-deploy.yml` enforces a strict gate sequence: secret validation → backend verification → readiness gate → deploy → smoke test → rollback instructions on failure.
-- `cancel-in-progress: false` ensures an in-flight mainnet deploy is never cancelled by a concurrent run.
-- `backend-deploy.yml` validates production deploy configuration and required secrets before triggering Render.
-- `user-onboarding-ci.yml` validates the full register → login → profile lifecycle on every onboarding-related change.
-- CI pipelines use concurrency groups to cancel stale runs and keep mainline validation fast.
-- Operational rollback guidance is documented in `docs/runbooks/mainnet-launch.md`, `docs/runbooks/user-onboarding.md`, and `docs/runbooks/api-evolution.md`.
-
-## Frontend API Evolution
-
-The `ApiClient` (`frontend/src/lib/api-client.ts`) provides:
-
-- **`ApiError`** — typed error class with `isNotFound`, `isUnauthorized`, `isServerError`, `isClientError` helpers and a machine-readable `code` field.
-- **Smart retry** — 4xx client errors are not retried (fail fast); 5xx and network errors retry up to 3 times with back-off.
-- **Enriched Sentry tags** — `httpStatus` and `errorCode` on every captured `ApiError`.
-- **Response mapping** — `mapProjectToCamelCase` handles both camelCase and snake_case backend responses for safe field-naming migrations.
-
-See [API Evolution Runbook](./docs/runbooks/api-evolution.md) for change procedures.
-- `backend-deploy.yml` now validates production deploy configuration, data integrity, and backend build/test before triggering Render.
-- `mainnet-deploy.yml` now runs an explicit manual production release gate with deploy config validation, data integrity, backend lint, build, and tests.
-- A new CI/CD incident management runbook documents incident triage, smoke-check failure handling, rollback, and recovery.
-- CI pipelines use concurrency groups to cancel stale runs and keep mainline validation fast.
-- Operational rollback guidance is documented in `docs/runbooks/ci-data-integrity.md`, `docs/runbooks/incident-management.md`, and `docs/deployment.md`.
 
 ## License
 

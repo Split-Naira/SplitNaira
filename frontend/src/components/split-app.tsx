@@ -7,6 +7,10 @@ import { useTranslations } from "next-intl";
 import { SplitApp as SplitAppLegacy } from "./split-app-legacy";
 import { useFocusTrap } from "./useFocusTrap";
 import useLockBodyScroll from "./useLockBodyScroll";
+import { useMaintenanceStatus } from "@/hooks/useMaintenanceStatus";
+import { MaintenanceBanner } from "./MaintenanceBanner";
+import { ConnectionStatusBanner } from "./ConnectionStatusBanner";
+import { useConnectionStatus } from "@/hooks/useConnectionStatus";
 
 const MODAL_SELECTORS = [
   "[role='dialog'][aria-modal='true']",
@@ -28,6 +32,13 @@ export function SplitApp() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const activeModalRef = useRef<HTMLElement | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+
+  // Single poll site for backend maintenance/degraded status (#934). The
+  // result is threaded down to SplitAppLegacy via a prop rather than having
+  // individual components poll independently.
+  const { status: maintenanceStatus, isWriteDisabled, message: maintenanceMessage } =
+    useMaintenanceStatus();
+  const connectionStatus = useConnectionStatus();
 
   const copy = useMemo(
     () =>
@@ -51,6 +62,21 @@ export function SplitApp() {
         ["Confirm Deposit", t("actions.confirmDeposit")],
         ["Confirm Pause", t("actions.confirmPause")],
         ["Confirm Resume", t("actions.confirmResume")],
+        ["Project identifier is required.", t("wizard.validation.projectIdRequired")],
+        ["Display title is required.", t("wizard.validation.titleRequired")],
+        ["Asset token is required.", t("wizard.validation.tokenRequired")],
+        ["Enter a valid Stellar token address.", t("wizard.validation.invalidTokenAddress")],
+        ["Media category is required.", t("wizard.validation.projectTypeRequired")],
+        ["Wallet address is required.", t("wizard.validation.addressRequired")],
+        ["Enter a valid Stellar address or contract ID.", t("wizard.validation.invalidAddress")],
+        ["Invalid Stellar address (G...) or contract ID (C...)", t("wizard.validation.invalidAddressGeneral")],
+        ["Duplicate address", t("wizard.validation.duplicateAddress")],
+        ["Alias is required.", t("wizard.validation.aliasRequired")],
+        ["Share is required.", t("wizard.validation.shareRequired")],
+        ["Share must be a whole integer in basis points.", t("wizard.validation.shareWholeInteger")],
+        ["Share must be a valid number.", t("wizard.validation.shareValidNumber")],
+        ["Share cannot exceed 10,000.", t("wizard.validation.shareMax")],
+        ["Total shares valid: 100% allocated", t("wizard.validation.sharesValid")],
       ]),
     [t],
   );
@@ -126,7 +152,16 @@ export function SplitApp() {
 
   return (
     <div ref={rootRef}>
-      <SplitAppLegacy onLoadingFlagsChange={onLoadingFlagsChange} />
+      <ConnectionStatusBanner status={connectionStatus} className="mx-auto mb-6 w-full max-w-4xl" />
+      <MaintenanceBanner
+        status={maintenanceStatus}
+        message={maintenanceMessage}
+        className="mx-auto mb-6 w-full max-w-4xl"
+      />
+      <SplitAppLegacy
+        onLoadingFlagsChange={onLoadingFlagsChange}
+        isWriteDisabled={isWriteDisabled}
+      />
     </div>
   );
 }

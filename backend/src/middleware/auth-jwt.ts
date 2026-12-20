@@ -1,8 +1,14 @@
 import type { Request, Response, NextFunction } from "express";
 import { verifyToken } from "../services/jwt.js";
+import { getSessionVersion } from "../services/session-revocation.js";
+import { logAuthEvent } from "../services/auth-events.js";
 
 export interface AuthenticatedUser {
   walletAddress: string;
+  /** Set only on tokens minted after signed wallet challenge verification. */
+  walletVerified?: boolean;
+  /** `sv` claim of the presented token (0 for tokens issued before it existed). */
+  sessionVersion?: number;
 }
 
 // Extends Express's Request type so `req.user` is properly typed at every
@@ -19,25 +25,27 @@ declare global {
 
 const BEARER_PREFIX = "bearer ";
 
-// ASSUMPTION: walletAddress is an EVM-style address. Drop this regex (and
-// the check that uses it) if you support non-EVM chains or a different
-// address format.
-const EVM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+// SplitNaira authenticates Stellar account/contract addresses in JWTs.
+const STELLAR_ADDRESS_REGEX = /^[GC][A-Z2-7]{55}$/;
 
-export function authJwtMiddleware(req: Request, res: Response, next: NextFunction) {
+export async function authJwtMiddleware(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
 
   // Authorization scheme names are case-insensitive per RFC 7235, so
   // "bearer", "Bearer", "BEARER" should all be accepted. The original
   // startsWith("Bearer ") would silently reject a valid token sent with
   // different casing by a client that doesn't happen to title-case it.
+  const requestId = res.locals.requestId as string | undefined;
+
   if (!header || !header.toLowerCase().startsWith(BEARER_PREFIX)) {
-    return res.status(401).json({ error: "unauthorized", message: "Missing or invalid token." });
+    logAuthEvent(res, "session_rejected", "failure", { reason: "MISSING_TOKEN" });
+    return res.status(401).json({ error: "unauthorized", code: "UNAUTHORIZED", message: "Missing or invalid token.", requestId, details: {} });
   }
 
   const token = header.slice(BEARER_PREFIX.length).trim();
   if (!token) {
-    return res.status(401).json({ error: "unauthorized", message: "Missing or invalid token." });
+    logAuthEvent(res, "session_rejected", "failure", { reason: "MISSING_TOKEN" });
+    return res.status(401).json({ error: "unauthorized", code: "UNAUTHORIZED", message: "Missing or invalid token.", requestId, details: {} });
   }
 
   let payload: unknown;
@@ -49,15 +57,51 @@ export function authJwtMiddleware(req: Request, res: Response, next: NextFunctio
     // with an unhandled exception instead of returning a clean 401.
     payload = verifyToken(token);
   } catch {
-    return res.status(401).json({ error: "unauthorized", message: "Token expired or invalid." });
+    logAuthEvent(res, "session_rejected", "failure", { reason: "INVALID_TOKEN" });
+    return res.status(401).json({ error: "unauthorized", code: "UNAUTHORIZED", message: "Token expired or invalid.", requestId, details: {} });
   }
 
   if (!isAuthenticatedUser(payload)) {
-    return res.status(401).json({ error: "unauthorized", message: "Token expired or invalid." });
+    logAuthEvent(res, "session_rejected", "failure", { reason: "INVALID_TOKEN" });
+    return res.status(401).json({ error: "unauthorized", code: "UNAUTHORIZED", message: "Token expired or invalid.", requestId, details: {} });
   }
 
-  req.user = { walletAddress: payload.walletAddress };
+  // Session revocation (#1446): a token is only valid while its `sv` claim
+  // matches the user's current sessionVersion. Tokens issued before `sv`
+  // existed count as version 0. A lookup failure goes to the error handler
+  // (fail closed) rather than letting the request through unchecked.
+  let currentVersion: number | null;
+  try {
+    currentVersion = await getSessionVersion(payload.walletAddress);
+  } catch (error) {
+    return next(error);
+  }
+  const tokenVersion = typeof payload.sv === "number" ? payload.sv : 0;
+  if (currentVersion !== null && tokenVersion !== currentVersion) {
+    logAuthEvent(res, "session_rejected", "failure", { reason: "SESSION_REVOKED" });
+    return res.status(401).json({ error: "unauthorized", code: "SESSION_REVOKED", message: "Session has been revoked. Please log in again.", requestId, details: {} });
+  }
+
+  req.user = {
+    walletAddress: payload.walletAddress,
+    sessionVersion: tokenVersion,
+    walletVerified: payload.walletVerified === true,
+  };
   next();
+}
+
+/** Fail closed for routes that require cryptographic wallet ownership proof. */
+export function requireVerifiedWallet(req: Request, res: Response, next: NextFunction) {
+  if (req.user?.walletVerified !== true) {
+    return res.status(401).json({
+      error: "unauthorized",
+      code: "WALLET_VERIFICATION_REQUIRED",
+      message: "Sign in with a verified wallet challenge to access creator analytics.",
+      requestId: res.locals.requestId as string | undefined,
+      details: {},
+    });
+  }
+  return next();
 }
 
 // Narrows the decoded payload before trusting it. verifyToken's return
@@ -65,10 +109,10 @@ export function authJwtMiddleware(req: Request, res: Response, next: NextFunctio
 // that verifies successfully but is missing (or has a malformed)
 // walletAddress claim would otherwise flow straight through as a valid
 // authenticated user.
-function isAuthenticatedUser(payload: unknown): payload is AuthenticatedUser {
+function isAuthenticatedUser(payload: unknown): payload is AuthenticatedUser & { sv?: unknown } {
   if (typeof payload !== "object" || payload === null) {
     return false;
   }
   const walletAddress = (payload as Record<string, unknown>).walletAddress;
-  return typeof walletAddress === "string" && EVM_ADDRESS_REGEX.test(walletAddress);
+  return typeof walletAddress === "string" && STELLAR_ADDRESS_REGEX.test(walletAddress);
 }

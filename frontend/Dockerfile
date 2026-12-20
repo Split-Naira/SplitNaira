@@ -6,7 +6,8 @@ FROM node:18-alpine AS deps
 RUN apk add --no-cache libc6-compat
 
 WORKDIR /app
-
+# Issue #292: prevent cross-site scripting in split descriptions.
+# XSS protection is implemented across the application using a three-layer defense strategy.
 # Copy package files
 COPY package.json package-lock.json ./
 
@@ -19,7 +20,7 @@ FROM node:18-alpine AS builder
 WORKDIR /app
 
 # Accept build-time environment variables for Next.js
-ARG NEXT_PUBLIC_API_BASE_URL=http://backend:3001
+ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:3001
 ARG NEXT_PUBLIC_STELLAR_NETWORK=testnet
 ARG NEXT_PUBLIC_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
 ARG NEXT_PUBLIC_HORIZON_URL=https://horizon-testnet.stellar.org

@@ -9,7 +9,7 @@
  */
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, type ReactElement } from "react";
 import { getExplorerUrl, getExplorerLabel } from "@/lib/stellar";
 import { useTransactionStatus } from "@/hooks/useTransactionStatus";
 import { CopyHashButton } from "./CopyHashButton";
@@ -23,10 +23,11 @@ export type SorobanReceiptLifecycle =
 export interface TransactionReceipt {
   hash: string;
   lifecycle: SorobanReceiptLifecycle;
-  action: "create" | "deposit" | "distribute" | "lock";
+  action: "create" | "deposit" | "distribute" | "lock" | "claim";
   projectId: string;
   title?: string;
   amount?: string;
+  token?: string;
   round?: number;
   failureReason?: string;
 }
@@ -86,9 +87,20 @@ const ACTION_COPY: Record<TransactionReceipt["action"], ActionCopy> = {
     timeoutSummary: () =>
       "The testnet is experiencing high latency. The lock transaction may still complete on-chain. Please verify on the explorer or try again.",
   },
+  claim: {
+    successTitle: "Claim Successful",
+    confirmingTitle: "Claiming Payout",
+    failedTitle: "Claim Failed",
+    successSummary: (r) =>
+      `Claimed ${r.amount ?? "your payout"} ${r.token ?? "tokens"} from ${r.projectId}.`,
+    confirmingSummary: () => "Waiting for the claim to finalize on ledger.",
+    failedSummary: () => "The claim transaction failed.",
+    timeoutSummary: () =>
+      "The result of this claim is not known yet. Check the explorer before claiming again.",
+  },
 };
 
-const ICONS: Record<TransactionReceipt["action"], JSX.Element> = {
+const ICONS: Record<TransactionReceipt["action"], ReactElement> = {
   create: (
     <path
       strokeLinecap="round"
@@ -108,6 +120,13 @@ const ICONS: Record<TransactionReceipt["action"], JSX.Element> = {
       strokeLinecap="round"
       strokeLinejoin="round"
       d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"
+    />
+  ),
+  claim: (
+    <path
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      d="M12 4.5v10.5m0 0l-4.5-4.5M12 15l4.5-4.5M4.5 19.5h15"
     />
   ),
   lock: (
@@ -147,10 +166,12 @@ export function TransactionReceiptView({
   receipt: TransactionReceipt;
   network: string | null;
   /** Explorer URL for this transaction. When omitted, it is derived from
-   * `getExplorerUrl(receipt.hash, network)` so existing callers keep working. */
-  explorerUrl?: string;
-  /** Explorer label. When omitted, derived from `getExplorerLabel(network)`. */
-  explorerLabel?: string;
+   * `getExplorerUrl(receipt.hash, network)` so existing callers keep working.
+   * Null when no link can be built for this network (#1114). */
+  explorerUrl?: string | null;
+  /** Explorer label. When omitted, derived from `getExplorerLabel(network)`.
+   * Null when the network is unsupported (#1114). */
+  explorerLabel?: string | null;
   /** Called when the user clicks "Refresh to Retry" on a timeout.
    * Defaults to a full page reload if not provided, preserving the
    * original behavior for existing call sites. */
@@ -176,7 +197,6 @@ export function TransactionReceiptView({
   useEffect(() => {
     if (realtimeStatus === "completed" && receipt.lifecycle === "confirming") {
       // Transaction completed - this could trigger a parent callback if needed
-      console.log(`Transaction ${receipt.hash} completed via SSE`);
     }
   }, [realtimeStatus, receipt.lifecycle, receipt.hash]);
 
@@ -184,6 +204,12 @@ export function TransactionReceiptView({
   const isFailed = receipt.lifecycle === "failed";
   const isSuccess = receipt.lifecycle === "success";
   const isTimeout = receipt.lifecycle === "timeout";
+
+  // A link needs both the URL and the chain label. Without the label the
+  // anchor would read "Verify on " — a link the user cannot place on a chain.
+  const canLinkExplorer = Boolean(resolvedExplorerUrl && resolvedExplorerLabel);
+  const showsExplorerAction =
+    isSuccess || isConfirming || isTimeout || isFailed;
 
   const title = isFailed
     ? actionCopy.failedTitle
@@ -299,7 +325,7 @@ export function TransactionReceiptView({
                 onClick={handleRetry}
                 className="text-[11px] font-medium text-orange-200 hover:text-white underline"
               >
-                Refresh to Retry CTA
+                {receipt.action === "claim" ? "Check claim status" : "Refresh to Retry CTA"}
               </button>
             </div>
           )}
@@ -310,9 +336,9 @@ export function TransactionReceiptView({
               </p>
               <CopyHashButton hash={receipt.hash} className="shrink-0" />
             </div>
-            {(isSuccess || isConfirming || isTimeout) && (
+            {canLinkExplorer && (isSuccess || isConfirming || isTimeout) && (
               <a
-                href={resolvedExplorerUrl}
+                href={resolvedExplorerUrl as string}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-[10px] font-bold text-greenBright underline underline-offset-4 hover:text-white transition-colors"
@@ -322,9 +348,9 @@ export function TransactionReceiptView({
                 {EXTERNAL_LINK_ICON}
               </a>
             )}
-            {isFailed && (
+            {canLinkExplorer && isFailed && (
               <a
-                href={resolvedExplorerUrl}
+                href={resolvedExplorerUrl as string}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-[10px] font-bold text-red-300/90 underline underline-offset-4 hover:text-white transition-colors"
@@ -333,6 +359,17 @@ export function TransactionReceiptView({
                 <span className="sr-only"> (opens in a new tab)</span>
                 {EXTERNAL_LINK_ICON}
               </a>
+            )}
+            {/* The on-chain action finished or failed and there is a hash to
+                look up, but no link can be built for this network. Say so
+                rather than leaving a silent gap (#1114). */}
+            {!canLinkExplorer && showsExplorerAction && (
+              <p
+                data-testid="explorer-link-unavailable"
+                className="text-[10px] font-bold uppercase tracking-widest text-muted opacity-60"
+              >
+                Explorer link unavailable for this network
+              </p>
             )}
           </div>
         </div>

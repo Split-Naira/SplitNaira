@@ -6,7 +6,7 @@ import {
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
-  xdr
+  xdr,
 } from "@stellar/stellar-sdk";
 
 import {
@@ -16,27 +16,21 @@ import {
   executeWithRetry,
   invalidateCache,
   invalidateCacheByPrefix,
+  getCached,
+  setCached,
   getCacheStats,
-  READ_CACHE_TTL_MS
+  READ_CACHE_TTL_MS,
 } from "../services/stellar.js";
 
-import {
-  AppError,
-  ErrorCode,
-  ErrorType,
-  translateSorobanError
-} from "../lib/errors.js";
+import { AppError, ErrorCode, ErrorType, translateSorobanError } from "../lib/errors.js";
 
 import {
   stellarAddressSchema,
   createSplitSchema,
   projectIdParamSchema,
-  lockProjectSchema,
-  depositSchema,
   updateMetadataSchema,
   updateCollaboratorsSchema,
   allowlistQuerySchema,
-  listProjectsSchema,
   distributeSchema,
   historyQuerySchema,
   adminTokenSchema,
@@ -44,23 +38,45 @@ import {
   isTokenAllowedQuerySchema,
   unallocatedQuerySchema,
   withdrawUnallocatedSchema,
-  claimSchema
+  claimSchema,
+  updateExpirationSchema,
 } from "../schemas/splits.js";
+
+import {
+  AdminAllowlistResponseSchema,
+  AdminStatusResponseSchema,
+  AdminIsTokenAllowedResponseSchema,
+  AdminTokenCountResponseSchema,
+  AdminUnallocatedResponseSchema,
+  AdminCacheStatsResponseSchema,
+  AdminUnsignedXdrResponseSchema,
+} from "../schemas/admin.schemas.js";
+import { withResponseValidation } from "../middleware/validateResponse.js";
+import { sendErrorResponse } from "../middleware/error.js";
+import {
+  claimableInfoSchema,
+  contractBoolSchema,
+  contractU32Schema,
+  getEventsResponseSchema,
+  stroopAmountSchema,
+  tokenDecimalsSchema,
+} from "../schemas/stellar-rpc.schemas.js";
+import {
+  decodeContractValue,
+  parseRpcResponse,
+  readSimulationRetval,
+} from "../services/rpc-response-validation.js";
 
 import {
   buildHistoryTopicFilters,
   decodeRoundHistoryEventValue,
-  decodePaymentHistoryEventValue
+  decodePaymentHistoryEventValue,
 } from "../services/contract-helpers.js";
 
 import {
   serializeBigInts,
   buildCreateProjectUnsignedXdr,
   simulateReadOnlyContractCall,
-  listProjects,
-  fetchProjectById,
-  buildLockProjectUnsignedXdr,
-  buildDepositUnsignedXdr,
   buildUpdateCollaboratorsUnsignedXdr,
   buildUpdateMetadataUnsignedXdr,
   buildPauseDistributionsUnsignedXdr,
@@ -69,10 +85,17 @@ import {
   buildDisallowTokenUnsignedXdr,
   buildWithdrawUnallocatedUnsignedXdr,
   buildClaimUnsignedXdr,
-  buildUnsignedContractCall
+  buildUnsignedContractCall,
+  assertProjectOwner,
 } from "../services/splits.service.js";
 import { logger } from "../services/logger.js";
 import { idempotencyMiddleware } from "../middleware/idempotency.js";
+import { recordProjectMutationIntent } from "../services/project-history.js";
+import {
+  assertProjectNotExpired,
+  configureProjectExpiration,
+  recordSplitCreationIntent,
+} from "../services/project-expiration.js";
 
 // Re-export all schemas, contract helpers, and services for backwards compatibility
 export {
@@ -82,10 +105,10 @@ export {
   projectIdParamSchema,
   lockProjectSchema,
   depositSchema,
+  listProjectsSchema,
   updateMetadataSchema,
   updateCollaboratorsSchema,
   allowlistQuerySchema,
-  listProjectsSchema,
   distributeSchema,
   historyQuerySchema,
   adminTokenSchema,
@@ -93,8 +116,18 @@ export {
   isTokenAllowedQuerySchema,
   unallocatedQuerySchema,
   withdrawUnallocatedSchema,
-  claimSchema
+  claimSchema,
 } from "../schemas/splits.js";
+
+export {
+  AdminAllowlistResponseSchema,
+  AdminStatusResponseSchema,
+  AdminIsTokenAllowedResponseSchema,
+  AdminTokenCountResponseSchema,
+  AdminUnallocatedResponseSchema,
+  AdminCacheStatsResponseSchema,
+  AdminUnsignedXdrResponseSchema,
+} from "../schemas/admin.schemas.js";
 
 export {
   toCollaboratorScVal,
@@ -106,7 +139,7 @@ export {
   parseStellarAddress,
   buildHistoryTopicFilters,
   decodeRoundHistoryEventValue,
-  decodePaymentHistoryEventValue
+  decodePaymentHistoryEventValue,
 } from "../services/contract-helpers.js";
 
 export {
@@ -115,10 +148,6 @@ export {
   buildCreateProjectUnsignedXdr,
   simulateReadOnlyContractCall,
   fetchProjectsFromContract,
-  listProjects,
-  fetchProjectById,
-  buildLockProjectUnsignedXdr,
-  buildDepositUnsignedXdr,
   buildUpdateCollaboratorsUnsignedXdr,
   buildUpdateMetadataUnsignedXdr,
   buildPauseDistributionsUnsignedXdr,
@@ -128,7 +157,7 @@ export {
   buildWithdrawUnallocatedUnsignedXdr,
   buildClaimUnsignedXdr,
   encodeCursor,
-  decodeCursor
+  decodeCursor,
 } from "../services/splits.service.js";
 
 function sendValidationError(
@@ -137,20 +166,23 @@ function sendValidationError(
   message: string,
   details: Record<string, unknown> = {}
 ) {
+  // #1640: `code` matches the shared errorHandler envelope for validation failures.
   return res.status(400).json({
     error: "validation_error",
+    code: ErrorCode.VALIDATION_ERROR,
     message,
     requestId,
-    details
+    details,
   });
 }
 
 function sendRpcError(res: Response, requestId: string, message: string, status = 502) {
   return res.status(status).json({
     error: "rpc_error",
+    code: "RPC_ERROR",
     message,
     requestId,
-    details: {}
+    details: {},
   });
 }
 
@@ -160,6 +192,7 @@ export const splitsRouter = Router();
 const ctrl = new SplitsController();
 
 splitsRouter.get("/", ctrl.listProjects.bind(ctrl));
+splitsRouter.get("/:projectId/public-summary", ctrl.getPublicSummary.bind(ctrl));
 splitsRouter.get("/:projectId", ctrl.getProject.bind(ctrl));
 /**
  * @openapi
@@ -171,201 +204,102 @@ splitsRouter.get("/:projectId", ctrl.getProject.bind(ctrl));
 splitsRouter.post("/:projectId/lock", ctrl.lockProject.bind(ctrl));
 splitsRouter.post("/:projectId/deposit", ctrl.deposit.bind(ctrl));
 
-function logPaymentsAdminAction(
-  res: Response,
-  action: string,
-  details: Record<string, unknown>
-) {
+splitsRouter.patch("/:projectId/expiration", async (req, res, next) => {
+  try {
+    const parsedId = projectIdParamSchema.safeParse(req.params.projectId);
+    const parsedBody = updateExpirationSchema.safeParse(req.body);
+    if (!parsedId.success || !parsedBody.success) {
+      return sendValidationError(res, res.locals.requestId, "Invalid request payload.", {
+        params: parsedId.success ? null : parsedId.error.flatten(),
+        body: parsedBody.success ? null : parsedBody.error.flatten(),
+      });
+    }
+
+    const projectId = parsedId.data;
+    await assertProjectOwner(projectId, parsedBody.data.owner);
+    await assertProjectNotExpired(projectId);
+    const expiration = await configureProjectExpiration(
+      projectId,
+      parsedBody.data.owner,
+      parsedBody.data.expiresAt,
+    );
+    invalidateCache(`project:${projectId}`);
+    invalidateCacheByPrefix("list_projects:");
+    return res.status(200).json(expiration);
+  } catch (error) {
+    return next(error);
+  }
+});
+
+function logPaymentsAdminAction(res: Response, action: string, details: Record<string, unknown>) {
   logger.info("Payments admin action prepared", {
     action,
-    ...details
+    ...details,
   });
 }
 
-splitsRouter.get("/", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = listProjectsSchema.safeParse(req.query);
-
-    if (!parsed.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid request payload.",
-        undefined,
-        parsed.error.flatten()
-      );
-    }
-
-    const { start, limit, search, type } = parsed.data;
-
-    const { projects, total } = await listProjects(
-      start,
-      limit,
-      search,
-      type
-    );
-
-    return res.status(200).json(
-      serializeBigInts({
-        projects,
-        total,
-        start,
-        limit,
-        hasMore: start + projects.length < total,
-      })
-    );
-  } catch (error) {
-    return next(error);
-  }
-});
 /**
- * @openapi
- * GET /splits/{projectId}
- * summary: Get project details by ID
- * description: Fetches the current on-chain state for a single split project.
- * tags: [Splits]
+ * Allowlist caching contract (Issue #1095): the allowlist reads
+ * (`/admin/allowlist`, `/admin/is-token-allowed`, `/admin/token-count`)
+ * intentionally bypass the read cache. `allow-token`/`disallow-token` only
+ * build unsigned XDR, and the admin wallet submits it, so the backend can't
+ * tell when the allowlist changes. If these reads are ever cached, add
+ * invalidation too; `allowlist-cache-invalidation.test.ts` checks this.
  */
-splitsRouter.get("/:projectId", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsedId = projectIdParamSchema.safeParse(req.params.projectId);
-    if (!parsedId.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid projectId format.",
-        undefined,
-        parsedId.error.flatten()
-      );
-    }
-    const projectId = parsedId.data;
+splitsRouter.get(
+  "/admin/allowlist",
+  withResponseValidation(
+    AdminAllowlistResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = allowlistQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
 
-    const project = await fetchProjectById(projectId);
-    if (!project) {
-      throw new AppError(
-        ErrorType.RPC,
-        ErrorCode.NOT_FOUND,
-        `Split project ${projectId} not found.`
-      );
-    }
+        const { start, limit } = parsed.data;
 
-    return res.status(200).json(serializeBigInts(project));
-  } catch (error) {
-    return next(error);
-  }
-});
+        try {
+          const [adminRetval, countRetval, tokensRetval] = await Promise.all([
+            simulateReadOnlyContractCall("get_admin"),
+            simulateReadOnlyContractCall("get_allowed_token_count"),
+            simulateReadOnlyContractCall("get_allowed_tokens", [
+              xdr.ScVal.scvU32(start),
+              xdr.ScVal.scvU32(limit),
+            ]),
+          ]);
 
-splitsRouter.post("/:projectId/lock", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsedId = projectIdParamSchema.safeParse(req.params.projectId);
-    if (!parsedId.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid projectId format.",
-        undefined,
-        parsedId.error.flatten()
-      );
-    }
-    const projectId = parsedId.data;
+          const adminValue = adminRetval ? scValToNative(adminRetval) : null;
+          const countValue = countRetval
+            ? decodeContractValue(
+                "simulateTransaction:get_allowed_token_count",
+                contractU32Schema,
+                countRetval
+              )
+            : 0;
+          const tokensValue = tokensRetval ? scValToNative(tokensRetval) : [];
 
-    const parsedBody = lockProjectSchema.safeParse(req.body);
-
-    if (!parsedBody.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid request payload.",
-        { message: "Check owner address." },
-        parsedBody.error.flatten()
-      );
-    }
-
-    const result = await buildLockProjectUnsignedXdr({
-      projectId,
-      owner: parsedBody.data.owner
-    });
-
-    return res.status(200).json(result);
-  } catch (error) {
-    if (error instanceof RequestValidationError) {
-      throw new AppError(ErrorType.VALIDATION, ErrorCode.VALIDATION_ERROR, error.message);
-    }
-    return next(error);
-  }
-});
-
-splitsRouter.get("/admin/allowlist", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = allowlistQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
-
-    const { start, limit } = parsed.data;
-
-    try {
-      const [adminRetval, countRetval, tokensRetval] = await Promise.all([
-        simulateReadOnlyContractCall("get_admin"),
-        simulateReadOnlyContractCall("get_allowed_token_count"),
-        simulateReadOnlyContractCall("get_allowed_tokens", [
-          xdr.ScVal.scvU32(start),
-          xdr.ScVal.scvU32(limit)
-        ])
-      ]);
-
-      const adminValue = adminRetval ? scValToNative(adminRetval) : null;
-      const countValue = countRetval ? scValToNative(countRetval) : 0;
-      const tokensValue = tokensRetval ? scValToNative(tokensRetval) : [];
-
-      return res.status(200).json(
-        serializeBigInts({ admin: adminValue, count: countValue, tokens: tokensValue })
-      );
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
+          return res
+            .status(200)
+            .json(serializeBigInts({ admin: adminValue, count: countValue, tokens: tokensValue }));
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return sendValidationError(res, requestId, error.message);
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
-
-splitsRouter.post("/:projectId/deposit", async (req, res, next) => {
-  try {
-    const requestId = res.locals.requestId;
-
-    const parsedParams = projectIdParamSchema.safeParse(req.params.projectId);
-    const parsedBody = depositSchema.safeParse(req.body);
-
-    if (!parsedParams.success || !parsedBody.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", {
-        params: parsedParams.success ? null : parsedParams.error.flatten(),
-        body: parsedBody.success ? null : parsedBody.error.flatten()
-      });
-    }
-
-    try {
-      const result = await buildDepositUnsignedXdr({
-        projectId: parsedParams.data,
-        from: parsedBody.data.from,
-        amount: parsedBody.data.amount
-      });
-      // Evict cached project state; balance will change after submission
-      invalidateCache(`project:${parsedParams.data}`);
-      invalidateCacheByPrefix("list_projects:");
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
-      }
-      throw error;
-    }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
 splitsRouter.patch("/:projectId/metadata", async (req, res, next) => {
   try {
@@ -377,7 +311,7 @@ splitsRouter.patch("/:projectId/metadata", async (req, res, next) => {
     if (!parsedParams.success || !parsedBody.success) {
       return sendValidationError(res, requestId, "Invalid request payload.", {
         params: parsedParams.success ? null : parsedParams.error.flatten(),
-        body: parsedBody.success ? null : parsedBody.error.flatten()
+        body: parsedBody.success ? null : parsedBody.error.flatten(),
       });
     }
 
@@ -385,6 +319,11 @@ splitsRouter.patch("/:projectId/metadata", async (req, res, next) => {
       const result = await buildUpdateMetadataUnsignedXdr({
         projectId: parsedParams.data,
         owner: parsedBody.data.owner,
+        title: parsedBody.data.title,
+        projectType: parsedBody.data.projectType,
+      });
+      // Intent only; history is written when metadata_updated is confirmed.
+      await recordProjectMutationIntent(parsedParams.data, parsedBody.data.owner, "metadata.updated", {
         title: parsedBody.data.title,
         projectType: parsedBody.data.projectType
       });
@@ -410,7 +349,7 @@ splitsRouter.put("/:projectId/collaborators", async (req, res, next) => {
     if (!parsedParams.success || !parsedBody.success) {
       return sendValidationError(res, requestId, "Invalid request payload.", {
         params: parsedParams.success ? null : parsedParams.error.flatten(),
-        body: parsedBody.success ? null : parsedBody.error.flatten()
+        body: parsedBody.success ? null : parsedBody.error.flatten(),
       });
     }
 
@@ -418,6 +357,10 @@ splitsRouter.put("/:projectId/collaborators", async (req, res, next) => {
       const result = await buildUpdateCollaboratorsUnsignedXdr({
         projectId: parsedParams.data,
         owner: parsedBody.data.owner,
+        collaborators: parsedBody.data.collaborators,
+      });
+      // Intent only; history is written when collaborators_updated is confirmed.
+      await recordProjectMutationIntent(parsedParams.data, parsedBody.data.owner, "collaborators.updated", {
         collaborators: parsedBody.data.collaborators
       });
       return res.status(200).json(result);
@@ -449,11 +392,19 @@ splitsRouter.post("/", idempotencyMiddleware(), async (req, res, next) => {
     const requestId = res.locals.requestId;
     const parsed = createSplitSchema.safeParse(req.body);
     if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
+      return sendValidationError(
+        res,
+        requestId,
+        "Invalid request payload.",
+        parsed.error.flatten()
+      );
     }
 
     try {
       const result = await buildCreateProjectUnsignedXdr(parsed.data);
+      // Intent only: split.created is written once project_created is
+      // confirmed on-chain (EventListenerService).
+      await recordSplitCreationIntent(parsed.data.projectId, parsed.data.owner, parsed.data.expiresAt);
       // Invalidate list cache so newly created project appears immediately
       invalidateCacheByPrefix("list_projects:");
       return res.status(200).json(result);
@@ -468,178 +419,231 @@ splitsRouter.post("/", idempotencyMiddleware(), async (req, res, next) => {
   }
 });
 
-splitsRouter.post("/:projectId/distribute", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsedId = projectIdParamSchema.safeParse(req.params.projectId);
-    if (!parsedId.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid projectId format.",
-        undefined,
-        parsedId.error.flatten()
-      );
-    }
-    const projectId = parsedId.data;
-
-    const parsedBody = distributeSchema.safeParse(req.body);
-    if (!parsedBody.success) {
-      throw new AppError(
-        ErrorType.VALIDATION,
-        ErrorCode.VALIDATION_ERROR,
-        "Invalid request payload.",
-        { message: "Check the distribution request body." },
-        parsedBody.error.flatten()
-      );
-    }
-
-    const config = loadStellarConfig();
-    const sourceAddress = parsedBody.data.sourceAddress || config.simulatorAccount;
-
+splitsRouter.post(
+  "/:projectId/distribute",
+  async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await buildUnsignedContractCall({
-        sourceAddress,
-        sourceRoleLabel: "source",
-        operation: "distribute",
-        args: [nativeToScVal(projectId, { type: "symbol" })]
-      });
-
-      // Evict cached project data; distribution round and balance will change
-      invalidateCache(`project:${projectId}`);
-      invalidateCacheByPrefix("list_projects:");
-
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
+      const parsedId = projectIdParamSchema.safeParse(req.params.projectId);
+      if (!parsedId.success) {
         throw new AppError(
-          ErrorType.ACCOUNT_STATE,
-          ErrorCode.ACCOUNT_NOT_FOUND,
-          error.message,
-          { message: "The account used to trigger distribution must exist and be funded.", action: "Check Source Wallet" }
+          ErrorType.VALIDATION,
+          ErrorCode.VALIDATION_ERROR,
+          "Invalid projectId format.",
+          undefined,
+          parsedId.error.flatten()
         );
       }
-      throw translateSorobanError(error);
-    }
-  } catch (error) {
-    return next(error);
-  }
-});
+      const projectId = parsedId.data;
+      await assertProjectNotExpired(projectId);
 
-splitsRouter.get("/:projectId/claimable/:address", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsedProjectId = projectIdParamSchema.safeParse(req.params.projectId);
-    const parsedAddress = stellarAddressSchema.safeParse(req.params.address);
+      const parsedBody = distributeSchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        throw new AppError(
+          ErrorType.VALIDATION,
+          ErrorCode.VALIDATION_ERROR,
+          "Invalid request payload.",
+          { message: "Check the distribution request body." },
+          parsedBody.error.flatten()
+        );
+      }
 
-    if (!parsedProjectId.success || !parsedAddress.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", {
-        params: {
-          projectId: parsedProjectId.success ? null : parsedProjectId.error.flatten(),
-          address: parsedAddress.success ? null : parsedAddress.error.flatten()
+      const config = loadStellarConfig();
+      const sourceAddress = parsedBody.data.sourceAddress || config.simulatorAccount;
+
+      try {
+        const pausedRetval = await simulateReadOnlyContractCall("is_distributions_paused");
+        const isPaused = pausedRetval
+          ? decodeContractValue(
+              "simulateTransaction:is_distributions_paused",
+              contractBoolSchema,
+              pausedRetval
+            )
+          : false;
+        if (isPaused) {
+          return sendErrorResponse(
+            res,
+            409,
+            "distributions_paused",
+            "Distributions are paused by the contract admin. Please try again after unpause.",
+          );
         }
-      });
+
+        const result = await buildUnsignedContractCall({
+          sourceAddress,
+          sourceRoleLabel: "source",
+          operation: "distribute",
+          args: [nativeToScVal(projectId, { type: "symbol" })],
+        });
+
+        // Evict cached project data; distribution round and balance will change
+        invalidateCache(`project:${projectId}`);
+        invalidateCacheByPrefix("list_projects:");
+
+        return res.status(200).json(result);
+      } catch (error) {
+        if (error instanceof RequestValidationError) {
+          throw new AppError(ErrorType.ACCOUNT_STATE, ErrorCode.ACCOUNT_NOT_FOUND, error.message, {
+            message: "The account used to trigger distribution must exist and be funded.",
+            action: "Check Source Wallet",
+          });
+        }
+        throw translateSorobanError(error);
+      }
+    } catch (error) {
+      return next(error);
     }
+  }
+);
 
-    const projectId = parsedProjectId.data;
-    const address = parsedAddress.data;
-    const config = loadStellarConfig();
-    const server = getStellarRpcServer();
-
-    let sourceAccount;
+splitsRouter.get(
+  "/:projectId/claimable/:address",
+  async (req: Request, res: Response, next: NextFunction) => {
     try {
-      sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount));
-    } catch {
-      return sendRpcError(res, requestId, "RPC operation failed.");
-    }
+      const requestId = res.locals.requestId;
+      const parsedProjectId = projectIdParamSchema.safeParse(req.params.projectId);
+      const parsedAddress = stellarAddressSchema.safeParse(req.params.address);
 
-    let simulated;
-    try {
-      const contract = new Contract(config.contractId);
-      const tx = new TransactionBuilder(sourceAccount, {
-        fee: BASE_FEE,
-        networkPassphrase: config.networkPassphrase
-      })
-        .addOperation(
-          contract.call(
-            "get_claimable",
-            nativeToScVal(projectId, { type: "symbol" }),
-            Address.fromString(address).toScVal()
+      if (!parsedProjectId.success || !parsedAddress.success) {
+        return sendValidationError(res, requestId, "Invalid request payload.", {
+          params: {
+            projectId: parsedProjectId.success ? null : parsedProjectId.error.flatten(),
+            address: parsedAddress.success ? null : parsedAddress.error.flatten(),
+          },
+        });
+      }
+
+      const projectId = parsedProjectId.data;
+      const address = parsedAddress.data;
+      const config = loadStellarConfig();
+      const server = getStellarRpcServer();
+
+      let sourceAccount;
+      try {
+        sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount), {
+          operation: "getAccount",
+        });
+      } catch {
+        return sendRpcError(res, requestId, "RPC operation failed.");
+      }
+
+      let simulated;
+      try {
+        const contract = new Contract(config.contractId);
+        const tx = new TransactionBuilder(sourceAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: config.networkPassphrase,
+        })
+          .addOperation(
+            contract.call(
+              "get_claimable",
+              nativeToScVal(projectId, { type: "symbol" }),
+              Address.fromString(address).toScVal()
+            )
           )
-        )
-        .setTimeout(300)
-        .build();
+          .setTimeout(300)
+          .build();
 
-      simulated = await executeWithRetry(() => server.simulateTransaction(tx));
-    } catch (error) {
-      throw translateSorobanError(error);
-    }
-
-    const retval = "result" in simulated ? simulated.result?.retval : undefined;
-    if (!retval) {
-      return sendRpcError(res, requestId, "RPC operation failed.");
-    }
-
-    return res.status(200).json({
-      projectId,
-      address,
-      claimable: serializeBigInts(scValToNative(retval))
-    });
-  } catch (error) {
-    return next(error);
-  }
-});
-
-splitsRouter.post("/admin/allow-token", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = adminTokenSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
-
-    try {
-      const result = await buildAllowTokenUnsignedXdr(parsed.data);
-      logPaymentsAdminAction(res, "allow_token", {
-        admin: parsed.data.admin,
-        token: parsed.data.token
-      });
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
+        simulated = await executeWithRetry(() => server.simulateTransaction(tx), {
+          operation: "simulateTransaction",
+        });
+      } catch (error) {
+        throw translateSorobanError(error);
       }
-      throw error;
-    }
-  } catch (error) {
-    return next(error);
-  }
-});
 
-splitsRouter.post("/admin/disallow-token", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = adminTokenSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
-
-    try {
-      const result = await buildDisallowTokenUnsignedXdr(parsed.data);
-      logPaymentsAdminAction(res, "disallow_token", {
-        admin: parsed.data.admin,
-        token: parsed.data.token
-      });
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
+      const retval = readSimulationRetval("get_claimable", simulated);
+      if (!retval) {
+        return sendRpcError(res, requestId, "RPC operation failed.");
       }
-      throw error;
+      const claimable = decodeContractValue(
+        "simulateTransaction:get_claimable",
+        claimableInfoSchema,
+        retval
+      );
+
+      return res.status(200).json({
+        projectId,
+        address,
+        claimable: serializeBigInts(claimable),
+      });
+    } catch (error) {
+      return next(error);
     }
-  } catch (error) {
-    return next(error);
   }
-});
+);
+
+splitsRouter.post(
+  "/admin/allow-token",
+  withResponseValidation(
+    AdminUnsignedXdrResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = adminTokenSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
+
+        try {
+          const result = await buildAllowTokenUnsignedXdr(parsed.data);
+          logPaymentsAdminAction(res, "allow_token", {
+            admin: parsed.data.admin,
+            token: parsed.data.token,
+          });
+          return res.status(200).json(result);
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return sendValidationError(res, requestId, error.message);
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
+      }
+    }
+  )
+);
+
+splitsRouter.post(
+  "/admin/disallow-token",
+  withResponseValidation(
+    AdminUnsignedXdrResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = adminTokenSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
+
+        try {
+          const result = await buildDisallowTokenUnsignedXdr(parsed.data);
+          logPaymentsAdminAction(res, "disallow_token", {
+            admin: parsed.data.admin,
+            token: parsed.data.token,
+          });
+          return res.status(200).json(result);
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return sendValidationError(res, requestId, error.message);
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
+      }
+    }
+  )
+);
 
 /**
  * @openapi
@@ -648,55 +652,77 @@ splitsRouter.post("/admin/disallow-token", async (req: Request, res: Response, n
  * description: Builds an unsigned XDR to pause contract-wide fund distributions. Requires admin API key.
  * tags: [Admin]
  */
-splitsRouter.post("/admin/pause-distributions", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = pauseDistributionsSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
+splitsRouter.post(
+  "/admin/pause-distributions",
+  withResponseValidation(
+    AdminUnsignedXdrResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = pauseDistributionsSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
 
-    try {
-      const result = await buildPauseDistributionsUnsignedXdr(parsed.data);
-      logPaymentsAdminAction(res, "pause_distributions", {
-        admin: parsed.data.admin
-      });
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
+        try {
+          const result = await buildPauseDistributionsUnsignedXdr(parsed.data);
+          logPaymentsAdminAction(res, "pause_distributions", {
+            admin: parsed.data.admin,
+          });
+          return res.status(200).json(result);
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return sendValidationError(res, requestId, error.message);
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
-splitsRouter.post("/admin/unpause-distributions", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = pauseDistributionsSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
+splitsRouter.post(
+  "/admin/unpause-distributions",
+  withResponseValidation(
+    AdminUnsignedXdrResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = pauseDistributionsSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
 
-    try {
-      const result = await buildUnpauseDistributionsUnsignedXdr(parsed.data);
-      logPaymentsAdminAction(res, "unpause_distributions", {
-        admin: parsed.data.admin
-      });
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return sendValidationError(res, requestId, error.message);
+        try {
+          const result = await buildUnpauseDistributionsUnsignedXdr(parsed.data);
+          logPaymentsAdminAction(res, "unpause_distributions", {
+            admin: parsed.data.admin,
+          });
+          return res.status(200).json(result);
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return sendValidationError(res, requestId, error.message);
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
 splitsRouter.get("/:projectId/history", async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -728,29 +754,48 @@ splitsRouter.get("/:projectId/history", async (req: Request, res: Response, next
 
     const { topicProjectId, roundTopic, paymentTopic } = buildHistoryTopicFilters(projectId);
 
-    const roundEventResponse = await executeWithRetry(() => server.getEvents({
-      cursor,
-      filters: [
-        {
-          type: "contract",
-          contractIds: [config.contractId],
-          topics: [[roundTopic], [topicProjectId]]
-        }
-      ],
-      limit
-    }));
+    const rawRoundEventResponse = await executeWithRetry(
+      () =>
+        server.getEvents({
+          cursor,
+          filters: [
+            {
+              type: "contract",
+              contractIds: [config.contractId],
+              topics: [[roundTopic], [topicProjectId]],
+            },
+          ],
+          limit,
+        }),
+      { operation: "getEvents" }
+    );
 
-    const paymentEventResponse = await executeWithRetry(() => server.getEvents({
-      cursor,
-      filters: [
-        {
-          type: "contract",
-          contractIds: [config.contractId],
-          topics: [[paymentTopic], [topicProjectId]]
-        }
-      ],
-      limit
-    }));
+    const rawPaymentEventResponse = await executeWithRetry(
+      () =>
+        server.getEvents({
+          cursor,
+          filters: [
+            {
+              type: "contract",
+              contractIds: [config.contractId],
+              topics: [[paymentTopic], [topicProjectId]],
+            },
+          ],
+          limit,
+        }),
+      { operation: "getEvents" }
+    );
+
+    const roundEventResponse = parseRpcResponse(
+      "getEvents",
+      getEventsResponseSchema,
+      rawRoundEventResponse
+    );
+    const paymentEventResponse = parseRpcResponse(
+      "getEvents",
+      getEventsResponseSchema,
+      rawPaymentEventResponse
+    );
 
     const events = [
       ...roundEventResponse.events.map((e) => {
@@ -761,7 +806,7 @@ splitsRouter.get("/:projectId/history", async (req: Request, res: Response, next
           amount: decoded.amount,
           txHash: e.txHash,
           ledgerCloseTime: e.ledgerClosedAt,
-          id: e.id
+          id: e.id,
         };
       }),
       ...paymentEventResponse.events.map((e) => {
@@ -772,23 +817,17 @@ splitsRouter.get("/:projectId/history", async (req: Request, res: Response, next
           amount: decoded.amount,
           txHash: e.txHash,
           ledgerCloseTime: e.ledgerClosedAt,
-          id: e.id
+          id: e.id,
         };
-      })
+      }),
     ].sort((a, b) => b.ledgerCloseTime.localeCompare(a.ledgerCloseTime));
 
     // Prefer the server-provided pagination cursor when available
-    const nextCursor =
-      // soroban-rpc getEvents commonly returns `cursor` for pagination
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ((roundEventResponse as any)?.cursor as string | undefined) ||
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ((paymentEventResponse as any)?.cursor as string | undefined) ||
-      null;
+    const nextCursor = roundEventResponse.cursor || paymentEventResponse.cursor || null;
 
     return res.status(200).json({
       items: serializeBigInts(events),
-      nextCursor
+      nextCursor,
     });
   } catch (error) {
     return next(error);
@@ -799,132 +838,236 @@ splitsRouter.get("/:projectId/history", async (req: Request, res: Response, next
 // Issue #152: Admin contract-state read routes
 // ============================================================
 
-splitsRouter.get("/admin/status", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    try {
-      const [adminRetval, pausedRetval] = await Promise.all([
-        simulateReadOnlyContractCall("get_admin"),
-        simulateReadOnlyContractCall("is_distributions_paused")
-      ]);
+splitsRouter.get(
+  "/admin/status",
+  withResponseValidation(
+    AdminStatusResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        try {
+          const [adminRetval, pausedRetval] = await Promise.all([
+            simulateReadOnlyContractCall("get_admin"),
+            simulateReadOnlyContractCall("is_distributions_paused"),
+          ]);
 
-      const admin = adminRetval ? String(scValToNative(adminRetval)) : null;
-      const isPaused = pausedRetval ? Boolean(scValToNative(pausedRetval)) : false;
+          const admin = adminRetval ? String(scValToNative(adminRetval)) : null;
+          const isPaused = pausedRetval
+            ? decodeContractValue(
+                "simulateTransaction:is_distributions_paused",
+                contractBoolSchema,
+                pausedRetval
+              )
+            : false;
 
-      return res.status(200).json({ admin, isPaused });
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return res.status(400).json({ error: "validation_error", message: error.message, requestId, details: {} });
+          return res.status(200).json({ admin, isPaused });
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return res
+              .status(400)
+              .json({
+                error: "validation_error",
+                code: ErrorCode.VALIDATION_ERROR,
+                message: error.message,
+                requestId,
+                details: {},
+              });
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
-splitsRouter.get("/admin/is-token-allowed", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = isTokenAllowedQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
-    const { token } = parsed.data;
+splitsRouter.get(
+  "/admin/is-token-allowed",
+  withResponseValidation(
+    AdminIsTokenAllowedResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = isTokenAllowedQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
+        const { token } = parsed.data;
 
-    try {
-      const retval = await simulateReadOnlyContractCall("is_token_allowed", [
-        Address.fromString(token).toScVal()
-      ]);
-      const isAllowed = retval ? Boolean(scValToNative(retval)) : false;
-      return res.status(200).json({ token, isAllowed });
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return res.status(400).json({ error: "validation_error", message: error.message, requestId, details: {} });
+        try {
+          const retval = await simulateReadOnlyContractCall("is_token_allowed", [
+            Address.fromString(token).toScVal(),
+          ]);
+          const isAllowed = retval
+            ? decodeContractValue("simulateTransaction:is_token_allowed", contractBoolSchema, retval)
+            : false;
+          return res.status(200).json({ token, isAllowed });
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return res
+              .status(400)
+              .json({
+                error: "validation_error",
+                code: ErrorCode.VALIDATION_ERROR,
+                message: error.message,
+                requestId,
+                details: {},
+              });
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
-splitsRouter.get("/admin/token-count", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    try {
-      const retval = await simulateReadOnlyContractCall("get_allowed_token_count");
-      const count = retval ? Number(scValToNative(retval)) : 0;
-      return res.status(200).json({ count });
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return res.status(400).json({ error: "validation_error", message: error.message, requestId, details: {} });
+splitsRouter.get(
+  "/admin/token-count",
+  withResponseValidation(
+    AdminTokenCountResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        try {
+          const retval = await simulateReadOnlyContractCall("get_allowed_token_count");
+          const count = retval
+            ? decodeContractValue(
+                "simulateTransaction:get_allowed_token_count",
+                contractU32Schema,
+                retval
+              )
+            : 0;
+          return res.status(200).json({ count });
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return res
+              .status(400)
+              .json({
+                error: "validation_error",
+                code: ErrorCode.VALIDATION_ERROR,
+                message: error.message,
+                requestId,
+                details: {},
+              });
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
 // ============================================================
 // Issue #166: Unallocated token recovery routes
 // ============================================================
 
-splitsRouter.get("/admin/unallocated", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = unallocatedQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
-    const { token } = parsed.data;
+splitsRouter.get(
+  "/admin/unallocated",
+  withResponseValidation(
+    AdminUnallocatedResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = unallocatedQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
+        const { token } = parsed.data;
 
-    try {
-      const retval = await simulateReadOnlyContractCall("get_unallocated_balance", [
-        Address.fromString(token).toScVal()
-      ]);
-      const unallocated = retval ? String(scValToNative(retval)) : "0";
-      return res.status(200).json({ token, unallocated });
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return res.status(400).json({ error: "validation_error", message: error.message, requestId, details: {} });
+        try {
+          const retval = await simulateReadOnlyContractCall("get_unallocated_balance", [
+            Address.fromString(token).toScVal(),
+          ]);
+          const unallocated = retval
+            ? decodeContractValue(
+                "simulateTransaction:get_unallocated_balance",
+                stroopAmountSchema,
+                retval
+              ).toString()
+            : "0";
+          return res.status(200).json({ token, unallocated });
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return res
+              .status(400)
+              .json({
+                error: "validation_error",
+                code: ErrorCode.VALIDATION_ERROR,
+                message: error.message,
+                requestId,
+                details: {},
+              });
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
+  )
+);
 
-splitsRouter.post("/admin/withdraw-unallocated", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const requestId = res.locals.requestId;
-    const parsed = withdrawUnallocatedSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return sendValidationError(res, requestId, "Invalid request payload.", parsed.error.flatten());
-    }
+splitsRouter.post(
+  "/admin/withdraw-unallocated",
+  withResponseValidation(
+    AdminUnsignedXdrResponseSchema,
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const requestId = res.locals.requestId;
+        const parsed = withdrawUnallocatedSchema.safeParse(req.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            res,
+            requestId,
+            "Invalid request payload.",
+            parsed.error.flatten()
+          );
+        }
 
-    try {
-      const result = await buildWithdrawUnallocatedUnsignedXdr(parsed.data);
-      logPaymentsAdminAction(res, "withdraw_unallocated", {
-        admin: parsed.data.admin,
-        token: parsed.data.token,
-        to: parsed.data.to,
-        amount: parsed.data.amount
-      });
-      return res.status(200).json(result);
-    } catch (error) {
-      if (error instanceof RequestValidationError) {
-        return res.status(400).json({ error: "validation_error", message: error.message, requestId, details: {} });
+        try {
+          const result = await buildWithdrawUnallocatedUnsignedXdr(parsed.data);
+          logPaymentsAdminAction(res, "withdraw_unallocated", {
+            admin: parsed.data.admin,
+            token: parsed.data.token,
+            to: parsed.data.to,
+            amount: parsed.data.amount,
+          });
+          return res.status(200).json(result);
+        } catch (error) {
+          if (error instanceof RequestValidationError) {
+            return res
+              .status(400)
+              .json({
+                error: "validation_error",
+                code: ErrorCode.VALIDATION_ERROR,
+                message: error.message,
+                requestId,
+                details: {},
+              });
+          }
+          throw error;
+        }
+      } catch (error) {
+        return next(error);
       }
-      throw error;
     }
-  } catch (error) {
-    return next(error);
-  }
-});
-
+  )
+);
 
 // ============================================================
 // Wave 5: self-service claim endpoint
@@ -940,14 +1083,14 @@ splitsRouter.post("/:projectId/claim", async (req: Request, res: Response, next:
     if (!parsedParams.success || !parsedBody.success) {
       return sendValidationError(res, requestId, "Invalid request payload.", {
         params: parsedParams.success ? null : parsedParams.error.flatten(),
-        body: parsedBody.success ? null : parsedBody.error.flatten()
+        body: parsedBody.success ? null : parsedBody.error.flatten(),
       });
     }
 
     try {
       const result = await buildClaimUnsignedXdr({
         projectId: parsedParams.data,
-        claimer: parsedBody.data.claimer
+        claimer: parsedBody.data.claimer,
       });
       // Evict cached project state; balance will change after submission
       invalidateCache(`project:${parsedParams.data}`);
@@ -963,10 +1106,85 @@ splitsRouter.post("/:projectId/claim", async (req: Request, res: Response, next:
     return next(error);
   }
 });
+
+// ============================================================
+// Token metadata (#1851): verified, on-chain token precision
+// ============================================================
+
+splitsRouter.get(
+  "/token-metadata/:token",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const requestId = res.locals.requestId;
+      const parsedToken = stellarAddressSchema.safeParse(req.params.token);
+
+      if (!parsedToken.success) {
+        return sendValidationError(res, requestId, "Invalid request payload.", {
+          params: { token: parsedToken.error.flatten() },
+        });
+      }
+
+      const token = parsedToken.data;
+      const cacheKey = `token_decimals:${token}`;
+      const cached = getCached<number>(cacheKey);
+      if (cached !== undefined) {
+        return res.status(200).json({ token, decimals: cached });
+      }
+
+      const config = loadStellarConfig();
+      const server = getStellarRpcServer();
+
+      let sourceAccount;
+      try {
+        sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount), {
+          operation: "getAccount",
+        });
+      } catch {
+        return sendRpcError(res, requestId, "RPC operation failed.");
+      }
+
+      let simulated;
+      try {
+        const contract = new Contract(token);
+        const tx = new TransactionBuilder(sourceAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: config.networkPassphrase,
+        })
+          .addOperation(contract.call("decimals"))
+          .setTimeout(300)
+          .build();
+
+        simulated = await executeWithRetry(() => server.simulateTransaction(tx), {
+          operation: "simulateTransaction",
+        });
+      } catch (error) {
+        throw translateSorobanError(error);
+      }
+
+      const retval = readSimulationRetval("decimals", simulated);
+      if (!retval) {
+        return sendRpcError(res, requestId, "RPC operation failed.");
+      }
+      const decimals = decodeContractValue("simulateTransaction:decimals", tokenDecimalsSchema, retval);
+
+      // Precision is immutable for the life of a token contract; cache far
+      // longer than the usual read TTL.
+      setCached(cacheKey, decimals, 24 * 60 * 60 * 1000);
+
+      return res.status(200).json({ token, decimals });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
 // ============================================================
 // Cache diagnostics (non-sensitive internal endpoint)
 // ============================================================
 
-splitsRouter.get("/admin/cache-stats", (_req: Request, res: Response) => {
-  res.status(200).json({ ...getCacheStats(), ttlMs: READ_CACHE_TTL_MS });
-});
+splitsRouter.get(
+  "/admin/cache-stats",
+  withResponseValidation(AdminCacheStatsResponseSchema, (_req: Request, res: Response) => {
+    res.status(200).json({ ...getCacheStats(), ttlMs: READ_CACHE_TTL_MS });
+  })
+);

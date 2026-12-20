@@ -2,7 +2,7 @@
   "schema": "https://splitnaira.dev/schemas/contract-interface.v1.json",
   "schemaVersion": 1,
   "generatedBy": "contracts/scripts/generate-interface.mjs",
-  "sourceHash": "80e0d7e002471c69cca52c450556b205b50455f6e28c3fdfed52f60a1958313c",
+  "sourceHash": "06138293f496df96f371cfb95c8bb1a8e3eeb781d6be08164ccbafd23bb51014",
   "sources": [
     "contracts/Cargo.toml",
     "contracts/lib.rs",
@@ -44,6 +44,27 @@
         {
           "name": "admin",
           "type": "Address"
+        }
+      ],
+      "returnType": "Result<(), SplitError>",
+      "mutability": "write"
+    },
+    {
+      "name": "get_max_collaborators",
+      "args": [],
+      "returnType": "u32",
+      "mutability": "write"
+    },
+    {
+      "name": "set_max_collaborators",
+      "args": [
+        {
+          "name": "admin",
+          "type": "Address"
+        },
+        {
+          "name": "value",
+          "type": "u32"
         }
       ],
       "returnType": "Result<(), SplitError>",
@@ -270,6 +291,21 @@
       "mutability": "read"
     },
     {
+      "name": "list_project_summaries",
+      "args": [
+        {
+          "name": "start",
+          "type": "u32"
+        },
+        {
+          "name": "limit",
+          "type": "u32"
+        }
+      ],
+      "returnType": "Vec<ProjectSummary>",
+      "mutability": "read"
+    },
+    {
       "name": "get_balance",
       "args": [
         {
@@ -374,6 +410,17 @@
       "mutability": "read"
     },
     {
+      "name": "migrate_flat_to_buckets",
+      "args": [
+        {
+          "name": "admin",
+          "type": "Address"
+        }
+      ],
+      "returnType": "Result<(), SplitError>",
+      "mutability": "maintenance"
+    },
+    {
       "name": "get_claimable",
       "args": [
         {
@@ -433,22 +480,22 @@
   ],
   "events": [
     {
-      "name": "project_created",
+      "name": "ProjectCreated",
       "rustName": "ProjectCreated",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "project_created"
+          "value": "ProjectCreated"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "field": "owner"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -464,22 +511,22 @@
       ]
     },
     {
-      "name": "project_locked",
+      "name": "ProjectLocked",
       "rustName": "ProjectLocked",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "project_locked"
+          "value": "ProjectLocked"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "field": "project_id"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -490,25 +537,22 @@
       ]
     },
     {
-      "name": "payment_sent",
+      "name": "PaymentSent",
       "rustName": "PaymentSent",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "payment_sent"
+          "value": "PaymentSent"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "recipient",
-          "amount"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -524,30 +568,27 @@
         {
           "name": "amount",
           "type": "i128",
-          "doc": ""
+          "doc": "Payment amount in stroops; must be > 0."
         }
       ]
     },
     {
-      "name": "distribution_complete",
+      "name": "DistributionComplete",
       "rustName": "DistributionComplete",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "distribution_complete"
+          "value": "DistributionComplete"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "round",
-          "total"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -558,36 +599,32 @@
         {
           "name": "round",
           "type": "u32",
-          "doc": ""
+          "doc": "Round counter (1-based)."
         },
         {
           "name": "total",
           "type": "i128",
-          "doc": ""
+          "doc": "Total amount distributed in this round, in stroops; must be ≥ 0."
         }
       ]
     },
     {
-      "name": "deposit_received",
+      "name": "DepositReceived",
       "rustName": "DepositReceived",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "deposit_received"
+          "value": "DepositReceived"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "from",
-          "amount",
-          "project_balance"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -603,32 +640,32 @@
         {
           "name": "amount",
           "type": "i128",
-          "doc": ""
+          "doc": "Deposited amount in stroops; must be > 0."
         },
         {
           "name": "project_balance",
           "type": "i128",
-          "doc": ""
+          "doc": "Running project balance after this deposit, in stroops; must be ≥ 0."
         }
       ]
     },
     {
-      "name": "metadata_updated",
+      "name": "MetadataUpdated",
       "rustName": "MetadataUpdated",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "metadata_updated"
+          "value": "MetadataUpdated"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "field": "project_id"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -639,27 +676,22 @@
       ]
     },
     {
-      "name": "unallocated_withdrawn",
+      "name": "UnallocatedWithdrawn",
       "rustName": "UnallocatedWithdrawn",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "unallocated_withdrawn"
+          "value": "UnallocatedWithdrawn"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "token"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "admin",
-          "to",
-          "amount",
-          "remaining_unallocated"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -680,35 +712,32 @@
         {
           "name": "amount",
           "type": "i128",
-          "doc": ""
+          "doc": "Amount withdrawn in stroops; must be > 0."
         },
         {
           "name": "remaining_unallocated",
           "type": "i128",
-          "doc": ""
+          "doc": "Remaining unallocated balance in stroops; must be ≥ 0."
         }
       ]
     },
     {
-      "name": "ownership_transferred",
+      "name": "OwnershipTransferred",
       "rustName": "OwnershipTransferred",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "ownership_transferred"
+          "value": "OwnershipTransferred"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "previous_owner",
-          "new_owner"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -729,22 +758,22 @@
       ]
     },
     {
-      "name": "collaborators_updated",
+      "name": "CollaboratorsUpdated",
       "rustName": "CollaboratorsUpdated",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "collaborators_updated"
+          "value": "CollaboratorsUpdated"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "field": "project_id"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -755,18 +784,18 @@
       ]
     },
     {
-      "name": "distributions_paused",
+      "name": "DistributionsPaused",
       "rustName": "DistributionsPaused",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "distributions_paused"
+          "value": "DistributionsPaused"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "admin"
+          "field": null
         }
       ],
       "data": {
@@ -781,18 +810,18 @@
       ]
     },
     {
-      "name": "distributions_unpaused",
+      "name": "DistributionsUnpaused",
       "rustName": "DistributionsUnpaused",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "distributions_unpaused"
+          "value": "DistributionsUnpaused"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "admin"
+          "field": null
         }
       ],
       "data": {
@@ -807,26 +836,22 @@
       ]
     },
     {
-      "name": "collaborator_claimed",
+      "name": "CollaboratorClaimed",
       "rustName": "CollaboratorClaimed",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "collaborator_claimed"
+          "value": "CollaboratorClaimed"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "tupleFields": [
-          "claimer",
-          "amount",
-          "distribution_round"
-        ]
+        "tupleFields": []
       },
       "fields": [
         {
@@ -842,32 +867,32 @@
         {
           "name": "amount",
           "type": "i128",
-          "doc": ""
+          "doc": "Claimed amount in stroops; must be > 0."
         },
         {
           "name": "distribution_round",
           "type": "u32",
-          "doc": ""
+          "doc": "1-based distribution round in which the claim was made."
         }
       ]
     },
     {
-      "name": "splits_updated_with_pending_balance",
+      "name": "SplitsUpdatedWithPendingBalance",
       "rustName": "SplitsUpdatedWithPendingBalance",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "splits_updated_with_pending_balance"
+          "value": "SplitsUpdatedWithPendingBalance"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "project_id"
+          "field": null
         }
       ],
       "data": {
-        "field": "pending_balance"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -878,27 +903,27 @@
         {
           "name": "pending_balance",
           "type": "i128",
-          "doc": ""
+          "doc": "Undistributed balance at the time of the split update, in stroops; must be > 0."
         }
       ]
     },
     {
-      "name": "token_allowed",
+      "name": "TokenAllowed",
       "rustName": "TokenAllowed",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "token_allowed"
+          "value": "TokenAllowed"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "token"
+          "field": null
         }
       ],
       "data": {
-        "field": "admin"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -914,22 +939,22 @@
       ]
     },
     {
-      "name": "token_disallowed",
+      "name": "TokenDisallowed",
       "rustName": "TokenDisallowed",
       "topics": [
         {
           "position": 0,
           "type": "Symbol",
-          "value": "token_disallowed"
+          "value": "TokenDisallowed"
         },
         {
           "position": 1,
           "type": "from_field",
-          "field": "token"
+          "field": null
         }
       ],
       "data": {
-        "field": "admin"
+        "tupleFields": []
       },
       "fields": [
         {
@@ -940,6 +965,45 @@
         {
           "name": "admin",
           "type": "Address",
+          "doc": ""
+        }
+      ]
+    },
+    {
+      "name": "accounting_discrepancy",
+      "rustName": "AccountingDiscrepancy",
+      "topics": [
+        {
+          "position": 0,
+          "type": "Symbol",
+          "value": "accounting_discrepancy"
+        },
+        {
+          "position": 1,
+          "type": "from_field",
+          "field": "token"
+        }
+      ],
+      "data": {
+        "tupleFields": [
+          "contract_balance",
+          "accounted_balance"
+        ]
+      },
+      "fields": [
+        {
+          "name": "token",
+          "type": "Address",
+          "doc": ""
+        },
+        {
+          "name": "contract_balance",
+          "type": "i128",
+          "doc": ""
+        },
+        {
+          "name": "accounted_balance",
+          "type": "i128",
           "doc": ""
         }
       ]
@@ -1027,7 +1091,42 @@
         {
           "name": "distribution_round",
           "type": "u32",
-          "doc": "Number of distribution rounds completed for this project"
+          "doc": "Push-based `distribute` rounds only (not `claim`)."
+        },
+        {
+          "name": "last_claim_amount",
+          "type": "i128",
+          "doc": "Most recent `claim` payout amount for this collaborator."
+        }
+      ]
+    },
+    "ProjectSummary": {
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "project_id",
+          "type": "Symbol",
+          "doc": "Unique project identifier"
+        },
+        {
+          "name": "title",
+          "type": "String",
+          "doc": "Human-readable title"
+        },
+        {
+          "name": "owner",
+          "type": "Address",
+          "doc": "Project owner"
+        },
+        {
+          "name": "locked",
+          "type": "bool",
+          "doc": "Whether collaborator configuration is immutable"
+        },
+        {
+          "name": "distribution_round",
+          "type": "u32",
+          "doc": "Number of completed distributions"
         }
       ]
     },
@@ -1057,6 +1156,14 @@
           "doc": "Tracks how much each address has claimed per project"
         },
         {
+          "name": "LastClaimAmount",
+          "fields": [
+            "Symbol",
+            "Address"
+          ],
+          "doc": "Amount from the most recent claim for a collaborator on a project"
+        },
+        {
           "name": "ProjectCount",
           "fields": [],
           "doc": "Total project count (for enumeration)"
@@ -1064,7 +1171,7 @@
         {
           "name": "ProjectIds",
           "fields": [],
-          "doc": "Stores all project IDs in order for enumeration"
+          "doc": "Deprecated flat project ID index. Use `ProjectIdsBucket` instead."
         },
         {
           "name": "ProjectIdsBucket",
@@ -1111,6 +1218,26 @@
           "name": "DistributionsPaused",
           "fields": [],
           "doc": "Global flag to pause all distributions (emergency stop)"
+        },
+        {
+          "name": "MaxCollaborators",
+          "fields": [],
+          "doc": "Admin-configurable per-project collaborator cap. When unset, the contract falls back to `DEFAULT_MAX_COLLABORATORS`."
+        },
+        {
+          "name": "ClaimEpoch",
+          "fields": [
+            "Symbol"
+          ],
+          "doc": "Monotonic per-project \"claim epoch\" counter. Bumped whenever new funds become claimable (a `deposit`) or the pending balance is settled by a push `distribute`. Used to enforce one claim per collaborator per epoch."
+        },
+        {
+          "name": "LastClaimEpoch",
+          "fields": [
+            "Symbol",
+            "Address"
+          ],
+          "doc": "The `ClaimEpoch` value a collaborator last successfully claimed at. Presence indicates the collaborator has claimed within the current epoch."
         }
       ]
     }
@@ -1119,97 +1246,117 @@
     {
       "name": "ProjectExists",
       "code": 1,
-      "doc": "Project ID already exists on-chain"
+      "doc": "A project with the specified ID already exists."
     },
     {
       "name": "NotFound",
       "code": 2,
-      "doc": "Project ID not found"
-    },
-    {
-      "name": "Unauthorized",
-      "code": 3,
-      "doc": "Caller is not the project owner"
-    },
-    {
-      "name": "InvalidSplit",
-      "code": 4,
-      "doc": "Basis points do not sum to exactly 10,000"
-    },
-    {
-      "name": "TooFewCollaborators",
-      "code": 5,
-      "doc": "Fewer than 2 collaborators provided"
-    },
-    {
-      "name": "ZeroShare",
-      "code": 6,
-      "doc": "A collaborator was assigned 0 basis points"
-    },
-    {
-      "name": "NoBalance",
-      "code": 7,
-      "doc": "Target project holds no balance to distribute"
+      "doc": "The requested project could not be found."
     },
     {
       "name": "AlreadyLocked",
       "code": 8,
-      "doc": "Project is already locked and cannot be modified"
+      "doc": "The project has already been permanently locked."
     },
     {
       "name": "ProjectLocked",
       "code": 9,
-      "doc": "Project is locked; splits cannot be updated"
+      "doc": "The project is locked and cannot be modified."
     },
     {
-      "name": "DuplicateCollaborator",
-      "code": 10,
-      "doc": "Duplicate collaborator address detected in split definition"
-    },
-    {
-      "name": "InvalidAmount",
-      "code": 11,
-      "doc": "Deposit or transfer amount is invalid"
-    },
-    {
-      "name": "TokenNotAllowed",
-      "code": 12,
-      "doc": "Token is not included in the configured allowlist"
-    },
-    {
-      "name": "AdminNotSet",
-      "code": 13,
-      "doc": "Contract admin is not configured yet"
-    },
-    {
-      "name": "ArithmeticOverflow",
-      "code": 14,
-      "doc": "Arithmetic overflow while aggregating balances or basis points"
-    },
-    {
-      "name": "InsufficientUnallocated",
-      "code": 15,
-      "doc": "Requested unallocated withdrawal exceeds available amount"
-    },
-    {
-      "name": "DistributionsPaused",
-      "code": 16,
-      "doc": "Distributions are currently paused by admin"
-    },
-    {
-      "name": "InvalidRecipient",
-      "code": 17,
-      "doc": "Withdrawal recipient must not be the contract itself (Wave 5 security hardening)"
+      "name": "Unauthorized",
+      "code": 3,
+      "doc": "The caller is not authorized to perform the requested action."
     },
     {
       "name": "NotACollaborator",
       "code": 18,
-      "doc": "Address is not registered as a collaborator on this project"
+      "doc": "The address is not a registered collaborator on the project."
+    },
+    {
+      "name": "InvalidSplit",
+      "code": 4,
+      "doc": "Collaborator basis points must total exactly 10,000."
+    },
+    {
+      "name": "TooFewCollaborators",
+      "code": 5,
+      "doc": "At least two collaborators are required."
+    },
+    {
+      "name": "ZeroShare",
+      "code": 6,
+      "doc": "A collaborator cannot have a zero share."
+    },
+    {
+      "name": "DuplicateCollaborator",
+      "code": 10,
+      "doc": "A duplicate collaborator address was provided."
+    },
+    {
+      "name": "InvalidAmount",
+      "code": 11,
+      "doc": "The specified deposit or transfer amount is invalid."
+    },
+    {
+      "name": "InvalidRecipient",
+      "code": 17,
+      "doc": "The recipient address is invalid.  This prevents funds from being sent to the contract itself."
     },
     {
       "name": "TooManyCollaborators",
       "code": 19,
-      "doc": "Project has exceeded the maximum allowed number of collaborators"
+      "doc": "The maximum number of collaborators has been exceeded."
+    },
+    {
+      "name": "NoBalance",
+      "code": 7,
+      "doc": "The project has no balance available for distribution."
+    },
+    {
+      "name": "TokenNotAllowed",
+      "code": 12,
+      "doc": "The token is not included in the configured allowlist."
+    },
+    {
+      "name": "InsufficientUnallocated",
+      "code": 15,
+      "doc": "The requested withdrawal exceeds the available unallocated funds."
+    },
+    {
+      "name": "AdminNotSet",
+      "code": 13,
+      "doc": "The contract administrator has not been configured."
+    },
+    {
+      "name": "DistributionsPaused",
+      "code": 16,
+      "doc": "Distribution operations are currently paused by the administrator."
+    },
+    {
+      "name": "AccountingDiscrepancy",
+      "code": 20,
+      "doc": "The cached accounted balance exceeds the contract's actual token balance."
+    },
+    {
+      "name": "InvalidMaxCollaborators",
+      "code": 21,
+      "doc": "The administrator-supplied collaborator capacity is outside the permitted range."
+    },
+    {
+      "name": "ArithmeticOverflow",
+      "code": 14,
+      "doc": "An arithmetic operation overflowed.  Error code `14` is intentionally preserved because it is already part of the contract's public error-code interface."
+    },
+    {
+      "name": "AlreadyClaimed",
+      "code": 22,
+      "doc": "The claimer has already claimed their entitlement for the current claim epoch (the period since the last deposit or push distribution).  This prevents a participant from draining a project balance by repeatedly claiming against the same entitlement. A new claim becomes available once new funds are deposited or a distribution round settles the current balance."
+    },
+    {
+      "name": "InvalidAdmin",
+      "code": 23,
+      "doc": "The proposed contract admin is not a usable account (#1765): for example the contract's own address, which can never authorize calls."
     }
   ]
 }

@@ -6,6 +6,17 @@ export interface Collaborator {
   basisPoints: number;
 }
 
+export type ParticipantPaymentState = "paid" | "pending" | "failed" | "unpaid";
+
+export interface ParticipantPaymentStatus {
+  address: string;
+  alias: string | null;
+  basisPoints: number;
+  status: ParticipantPaymentState;
+  roundId: string | null;
+  lastUpdated: number | null;
+}
+
 export interface SplitProject {
   projectId: string;
   title: string;
@@ -17,6 +28,12 @@ export interface SplitProject {
   totalDistributed: string;
   distributionRound: number;
   balance: string;
+  participantPaymentStatuses?: ParticipantPaymentStatus[] | null;
+  /** Authoritative off-chain expiry (ISO-8601, UTC). `null` = no expiry; absent = unknown. */
+  expiresAt?: string | null;
+  /** Off-chain archival marker. Absent when the backend could not report it. */
+  archived?: boolean;
+  archivedAt?: string | null;
 }
 
 // Extended type for frontend backward compatibility
@@ -28,18 +45,18 @@ export function getHorizonUrl(network: StellarNetwork) {
     : "https://horizon-testnet.stellar.org";
 }
 
-export function getExplorerUrl(hash: string, network: StellarNetwork | string | null) {
-  const isMainnet = network === "mainnet" || network === "public";
-  const baseUrl = isMainnet
-    ? "https://stellar.expert/explorer/public"
-    : "https://stellar.expert/explorer/testnet";
-  return `${baseUrl}/tx/${hash}`;
-}
-
-export function getExplorerLabel(network: StellarNetwork | string | null) {
-  const isMainnet = network === "mainnet" || network === "public";
-  return isMainnet ? "Stellar.expert (Mainnet)" : "Stellar.expert (Testnet)";
-}
+/**
+ * Explorer helpers now live in `lib/explorer.ts` (#1311), which is the single
+ * source of truth. These re-exports keep existing imports working.
+ *
+ * Note the contract change: both return `null` for an unrecognised network
+ * instead of silently falling back to testnet. Callers must render no link in
+ * that case rather than a link to the wrong chain.
+ */
+export {
+  getTransactionExplorerUrl as getExplorerUrl,
+  getExplorerLabel,
+} from "./explorer";
 
 export function formatBasisPoints(bps: number) {
   return `${(bps / 100).toFixed(2)}%`;

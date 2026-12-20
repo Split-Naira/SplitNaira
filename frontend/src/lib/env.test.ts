@@ -11,7 +11,7 @@ const VALID_ENV: Record<string, string> = {
   NEXT_PUBLIC_CONTRACT_ID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 };
 
-const ENV_KEYS = Object.keys(VALID_ENV);
+const ENV_KEYS = [...Object.keys(VALID_ENV), "NEXT_PUBLIC_NETWORK", "NEXT_PUBLIC_TX_POLL_TIMEOUT"];
 let savedEnv: Record<string, string | undefined>;
 
 // ─── Setup / teardown ─────────────────────────────────────────────────────────
@@ -62,9 +62,9 @@ describe("validateEnv()", () => {
   });
 
   it("accepts legacy NEXT_PUBLIC_NETWORK as an alias for NEXT_PUBLIC_STELLAR_NETWORK", () => {
+    const { NEXT_PUBLIC_STELLAR_NETWORK: _omit, ...rest } = VALID_ENV;
     Object.assign(process.env, {
-      ...VALID_ENV,
-      NEXT_PUBLIC_STELLAR_NETWORK: undefined as unknown as string,
+      ...rest,
       NEXT_PUBLIC_NETWORK: "mainnet",
     });
     const env = validateEnv();
@@ -118,6 +118,35 @@ describe("validateEnv()", () => {
     expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_HORIZON_URL/);
   });
 
+  it("rejects remote HTTP Stellar endpoints in production", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "production",
+      NEXT_PUBLIC_SOROBAN_RPC_URL: "http://rpc.example.com",
+    });
+    expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_SOROBAN_RPC_URL.*https in production/);
+  });
+
+  it("rejects credentials in Stellar endpoint URLs", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NEXT_PUBLIC_HORIZON_URL: "https://user:pass@horizon-testnet.stellar.org",
+    });
+    expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_HORIZON_URL.*must not include URL credentials/);
+  });
+
+  it("allows localhost HTTP Stellar endpoints in development", () => {
+    Object.assign(process.env, {
+      ...VALID_ENV,
+      NODE_ENV: "development",
+      NEXT_PUBLIC_HORIZON_URL: "http://localhost:8000",
+      NEXT_PUBLIC_SOROBAN_RPC_URL: "http://127.0.0.1:8000/rpc",
+    });
+    const env = validateEnv();
+    expect(env.NEXT_PUBLIC_HORIZON_URL).toBe("http://localhost:8000");
+    expect(env.NEXT_PUBLIC_SOROBAN_RPC_URL).toBe("http://127.0.0.1:8000/rpc");
+  });
+
   it("throws when NEXT_PUBLIC_API_BASE_URL is not a valid URL", () => {
     Object.assign(process.env, {
       ...VALID_ENV,
@@ -145,24 +174,43 @@ describe("validateEnv()", () => {
     warnSpy.mockRestore();
   });
 
-  it("throws when CONTRACT_ID is absent during a production build", async () => {
+  // A missing contract ID used to throw in production, which crashed every page
+  // in the browser (including the landing page). It must only warn.
+  it("warns but does not throw when CONTRACT_ID is absent in production", async () => {
     vi.resetModules();
     const savedNodeEnv = process.env.NODE_ENV;
     const savedNextPhase = process.env.NEXT_PHASE;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const { NEXT_PUBLIC_CONTRACT_ID: _omit, ...rest } = VALID_ENV;
     Object.assign(process.env, rest, { NODE_ENV: "production", NEXT_PHASE: "phase-production-build" });
     delete process.env.NEXT_PUBLIC_CONTRACT_ID;
 
     try {
       const mod = await import("./env");
-      expect(() => mod.validateEnv()).toThrowError(/NEXT_PUBLIC_CONTRACT_ID/);
+      expect(mod.validateEnv().NEXT_PUBLIC_CONTRACT_ID).toBe("");
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("NEXT_PUBLIC_CONTRACT_ID"));
     } finally {
+      warnSpy.mockRestore();
       vi.resetModules();
       if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = savedNodeEnv;
       if (savedNextPhase === undefined) delete process.env.NEXT_PHASE;
       else process.env.NEXT_PHASE = savedNextPhase;
     }
+  });
+
+  it("treats an empty CONTRACT_ID (as in .env.example) as unset", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    Object.assign(process.env, { ...VALID_ENV, NEXT_PUBLIC_CONTRACT_ID: "" });
+
+    expect(validateEnv().NEXT_PUBLIC_CONTRACT_ID).toBe("");
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("NEXT_PUBLIC_CONTRACT_ID"));
+    warnSpy.mockRestore();
+  });
+
+  it("throws when CONTRACT_ID is set but malformed", () => {
+    Object.assign(process.env, { ...VALID_ENV, NEXT_PUBLIC_CONTRACT_ID: "not-a-contract" });
+    expect(() => validateEnv()).toThrowError(/NEXT_PUBLIC_CONTRACT_ID/);
   });
 
   it("does not warn when CONTRACT_ID is provided", () => {
