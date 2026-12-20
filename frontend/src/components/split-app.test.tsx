@@ -126,6 +126,11 @@ vi.mock("@/lib/api", () => ({
     return mocks.mockGetAllSplits(...args);
   }),
   getClaimable: mocks.mockGetClaimable,
+  buildClaimXdr: vi.fn().mockResolvedValue({
+    xdr: "MOCK_CLAIM_XDR",
+    metadata: { networkPassphrase: "TESTNET", contractId: "CID" }
+  }),
+  getTokenDecimals: vi.fn().mockResolvedValue(7),
   getSplit: mocks.mockGetSplit,
   getProjectHistory: mocks.mockGetProjectHistory,
   getTokenAllowlist: mocks.mockGetTokenAllowlist,

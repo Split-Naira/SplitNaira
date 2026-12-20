@@ -20,18 +20,27 @@ export class AmountParseError extends Error {
   }
 }
 
-/** Parses a user-entered token amount (e.g. "12.5") into stroops. */
-export function parseTokenAmount(raw: string): bigint {
+/**
+ * Parses a user-entered token amount (e.g. "12.5") into the token's smallest
+ * unit.
+ *
+ * `decimals` defaults to `TOKEN_DECIMALS` (7), which is only a *confirmed*
+ * precision for the native Stellar Asset Contract. A caller holding a
+ * verified, on-chain-read precision for a different token (#1851) must pass
+ * it explicitly rather than relying on this default.
+ */
+export function parseTokenAmount(raw: string, decimals: number = TOKEN_DECIMALS): bigint {
   const value = raw.trim();
   if (!value) throw new AmountParseError("Enter an amount.");
   const match = DECIMAL_PATTERN.exec(value);
   if (!match) throw new AmountParseError("Enter a plain decimal number, e.g. 12.5.");
   const [, whole, fraction = ""] = match;
-  if (fraction.length > TOKEN_DECIMALS) {
-    throw new AmountParseError(`Use at most ${TOKEN_DECIMALS} decimal places.`);
+  if (fraction.length > decimals) {
+    throw new AmountParseError(`Use at most ${decimals} decimal places.`);
   }
-  const padded = fraction.padEnd(TOKEN_DECIMALS, "0");
-  return BigInt(whole) * STROOPS_PER_TOKEN + BigInt(padded);
+  const unitsPerToken = 10n ** BigInt(decimals);
+  const padded = fraction.padEnd(decimals, "0");
+  return BigInt(whole) * unitsPerToken + (padded ? BigInt(padded) : 0n);
 }
 
 /**
@@ -53,19 +62,28 @@ export function toBigIntAmount(value: string | number | bigint | null | undefine
   return 0n;
 }
 
-/** Formats stroops as a token amount with grouping, trimming trailing zeros. */
+/**
+ * Formats an integer amount (in the token's smallest unit) with grouping,
+ * trimming trailing zeros.
+ *
+ * `decimals` defaults to `TOKEN_DECIMALS` (7) — confirmed only for the native
+ * Stellar Asset Contract. Pass a verified per-token precision (#1851) for
+ * any other token.
+ */
 export function formatStroops(
   value: string | number | bigint | null | undefined,
-  { maxDecimals = TOKEN_DECIMALS }: { maxDecimals?: number } = {},
+  { maxDecimals, decimals = TOKEN_DECIMALS }: { maxDecimals?: number; decimals?: number } = {},
 ): string {
+  const unitsPerToken = 10n ** BigInt(decimals);
+  const resolvedMaxDecimals = maxDecimals ?? decimals;
   const stroops = toBigIntAmount(value);
   const negative = stroops < 0n;
   const abs = negative ? -stroops : stroops;
-  const whole = abs / STROOPS_PER_TOKEN;
-  const fraction = (abs % STROOPS_PER_TOKEN)
+  const whole = abs / unitsPerToken;
+  const fraction = (abs % unitsPerToken)
     .toString()
-    .padStart(TOKEN_DECIMALS, "0")
-    .slice(0, Math.max(0, Math.min(maxDecimals, TOKEN_DECIMALS)))
+    .padStart(decimals, "0")
+    .slice(0, Math.max(0, Math.min(resolvedMaxDecimals, decimals)))
     .replace(/0+$/, "");
   const grouped = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `${negative ? "-" : ""}${grouped}${fraction ? `.${fraction}` : ""}`;

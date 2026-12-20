@@ -16,6 +16,8 @@ import {
   executeWithRetry,
   invalidateCache,
   invalidateCacheByPrefix,
+  getCached,
+  setCached,
   getCacheStats,
   READ_CACHE_TTL_MS,
 } from "../services/stellar.js";
@@ -57,6 +59,7 @@ import {
   contractU32Schema,
   getEventsResponseSchema,
   stroopAmountSchema,
+  tokenDecimalsSchema,
 } from "../schemas/stellar-rpc.schemas.js";
 import {
   decodeContractValue,
@@ -1099,6 +1102,78 @@ splitsRouter.post("/:projectId/claim", async (req: Request, res: Response, next:
     return next(error);
   }
 });
+
+// ============================================================
+// Token metadata (#1851): verified, on-chain token precision
+// ============================================================
+
+splitsRouter.get(
+  "/token-metadata/:token",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const requestId = res.locals.requestId;
+      const parsedToken = stellarAddressSchema.safeParse(req.params.token);
+
+      if (!parsedToken.success) {
+        return sendValidationError(res, requestId, "Invalid request payload.", {
+          params: { token: parsedToken.error.flatten() },
+        });
+      }
+
+      const token = parsedToken.data;
+      const cacheKey = `token_decimals:${token}`;
+      const cached = getCached<number>(cacheKey);
+      if (cached !== undefined) {
+        return res.status(200).json({ token, decimals: cached });
+      }
+
+      const config = loadStellarConfig();
+      const server = getStellarRpcServer();
+
+      let sourceAccount;
+      try {
+        sourceAccount = await executeWithRetry(() => server.getAccount(config.simulatorAccount), {
+          operation: "getAccount",
+        });
+      } catch {
+        return sendRpcError(res, requestId, "RPC operation failed.");
+      }
+
+      let simulated;
+      try {
+        const contract = new Contract(token);
+        const tx = new TransactionBuilder(sourceAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: config.networkPassphrase,
+        })
+          .addOperation(contract.call("decimals"))
+          .setTimeout(300)
+          .build();
+
+        simulated = await executeWithRetry(() => server.simulateTransaction(tx), {
+          operation: "simulateTransaction",
+        });
+      } catch (error) {
+        throw translateSorobanError(error);
+      }
+
+      const retval = readSimulationRetval("decimals", simulated);
+      if (!retval) {
+        return sendRpcError(res, requestId, "RPC operation failed.");
+      }
+      const decimals = decodeContractValue("simulateTransaction:decimals", tokenDecimalsSchema, retval);
+
+      // Precision is immutable for the life of a token contract; cache far
+      // longer than the usual read TTL.
+      setCached(cacheKey, decimals, 24 * 60 * 60 * 1000);
+
+      return res.status(200).json({ token, decimals });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
 // ============================================================
 // Cache diagnostics (non-sensitive internal endpoint)
 // ============================================================

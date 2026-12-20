@@ -55,7 +55,8 @@ interface DashboardViewProps {
   refreshTokenAllowlist: () => Promise<unknown>;
   isLoadingDashboard: boolean;
   dashboardData: SplitProject[];
-  userEarnings: Record<string, string>;
+  /** `null` means a claimable read failed (RPC/network error) — unknown, not zero (#1848). */
+  userEarnings: Record<string, string | null>;
   adminStatus: AdminStatusState | null;
   isLoadingAdminStatus: boolean;
   refreshAdminStatus: () => Promise<unknown>;
@@ -229,6 +230,12 @@ export function DashboardView({
     () => sumByToken(myProjects, (p) => userEarnings[p.projectId]),
     [myProjects, userEarnings],
   );
+  // A failed claimable read is `null`, not a real zero (#1848) — never fold
+  // it silently into the total without saying so.
+  const unavailableEarningsCount = useMemo(
+    () => myProjects.filter((p) => userEarnings[p.projectId] === null).length,
+    [myProjects, userEarnings],
+  );
 
   const openProject = (project: SplitProject) => {
     setSearchProjectId(project.projectId);
@@ -293,7 +300,10 @@ export function DashboardView({
               icon={<Wallet className="h-4 w-4" />}
               hint={
                 wallet.connected
-                  ? `Claimed across ${myProjects.length} project${myProjects.length === 1 ? "" : "s"} you are part of.`
+                  ? `Claimed across ${myProjects.length} project${myProjects.length === 1 ? "" : "s"} you are part of.` +
+                    (unavailableEarningsCount > 0
+                      ? ` Unavailable for ${unavailableEarningsCount} project${unavailableEarningsCount === 1 ? "" : "s"} right now.`
+                      : "")
                   : "Connect a wallet to see your share."
               }
             />

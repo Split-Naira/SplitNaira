@@ -9,6 +9,7 @@ import { useLocale, useTranslations } from "next-intl";
 
 import {
   buildAllowTokenXdr,
+  buildClaimXdr,
   buildCreateSplitXdr,
   buildDisallowTokenXdr,
   buildDepositXdr,
@@ -79,6 +80,7 @@ import {
   stroopsToSafeNumber,
   toBigIntAmount,
 } from "@/lib/amounts";
+import { resolveTokenMetadata, type TokenMetadata } from "@/lib/token-metadata";
 
 import { DashboardView } from "./dashboard/DashboardView";
 import { CreateSplitWizard } from "./create/CreateSplitWizard";
@@ -156,12 +158,17 @@ const TAB_ICONS = {
 } as const;
 
 /** Returns a message for an invalid deposit amount, or null when it's valid (#1267). */
-export function getDepositAmountError(raw: string): string | null {
+/**
+ * `decimals` defaults to the confirmed native-asset precision (7). Pass the
+ * selected token's verified precision (#1851) once it has been resolved;
+ * callers must not submit while it is still unknown.
+ */
+export function getDepositAmountError(raw: string, decimals?: number): string | null {
   const value = raw.trim();
   if (!value) return "Enter an amount to deposit.";
   if (value.startsWith("-")) return "Enter an amount greater than 0.";
   try {
-    const stroops = parseTokenAmount(value);
+    const stroops = parseTokenAmount(value, decimals);
     if (stroops <= 0n) return "Enter an amount greater than 0.";
     stroopsToSafeNumber(stroops);
     return null;
@@ -286,8 +293,14 @@ export function SplitApp({
   const [showDepositModal, setShowDepositModal] = useState(false);
   const [depositAmount, setDepositAmount] = useState("");
   const [depositAttempted, setDepositAttempted] = useState(false);
+  // Verified precision for the project's token (#1851): resolved while the
+  // deposit modal is open, never guessed. `null` means unresolved/unknown,
+  // and the deposit is refused until this becomes a confirmed number.
+  const [depositTokenMeta, setDepositTokenMeta] = useState<TokenMetadata | null>(null);
+  const [isResolvingDepositTokenMeta, setIsResolvingDepositTokenMeta] = useState(false);
   const depositAmountInputRef = useRef<HTMLInputElement | null>(null);
   const [isDepositing, setIsDepositing] = useState(false);
+  const [isClaiming, setIsClaiming] = useState(false);
   const [history, setHistory] = useState<ProjectHistoryItem[]>([]);
   const [historyCursor, setHistoryCursor] = useState<string | null>(null);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
@@ -320,7 +333,9 @@ export function SplitApp({
   const [isUpdatingCollaborators, setIsUpdatingCollaborators] = useState(false);
 
   const [dashboardData, setDashboardData] = useState<SplitProject[]>([]);
-  const [userEarnings, setUserEarnings] = useState<Record<string, string>>({});
+  // `null` means the claimable read failed (RPC/network error), distinct from
+  // a genuine zero balance — never default an unavailable read to "0" (#1848).
+  const [userEarnings, setUserEarnings] = useState<Record<string, string | null>>({});
   const [isLoadingDashboard, setIsLoadingDashboard] = useState(false);
   const [dashboardListLoaded, setDashboardListLoaded] = useState(false);
   const [tokenAllowlist, setTokenAllowlist] = useState<TokenAllowlistState | null>(null);
@@ -429,7 +444,7 @@ export function SplitApp({
     ? isOwner(tokenAllowlist.admin, wallet.address)
     : false;
 
-  const sorobanSplitFlowBusy = isSubmitting || isLocking || isDepositing;
+  const sorobanSplitFlowBusy = isSubmitting || isLocking || isDepositing || isClaiming;
 
   useEffect(() => {
     let cancelled = false;
@@ -1018,6 +1033,16 @@ export function SplitApp({
     return Boolean(fetchedProject && !fetchedProject.locked && isProjectOwner);
   }, [fetchedProject, isProjectOwner]);
 
+  // Claim is self-service: the connected wallet must itself be a listed
+  // collaborator. Never let a typed/selected address stand in as proof of
+  // identity here — only `wallet.address` is ever sent as the claimer (#1847).
+  const isCollaborator = useMemo(() => {
+    if (!fetchedProject || !wallet.address) return false;
+    return fetchedProject.collaborators.some(
+      (c) => c.address.toUpperCase() === wallet.address!.toUpperCase(),
+    );
+  }, [fetchedProject, wallet.address]);
+
   const onLockProject = () => submissionGuard.run("lock", runLockProject);
 
   const runLockProject = async () => {
@@ -1072,11 +1097,13 @@ export function SplitApp({
 
   // Deposit amount validation (#1267). Shown once the user submits, or as
   // soon as a non-empty value is invalid.
-  const depositAmountError = getDepositAmountError(depositAmount);
+  const depositAmountError = getDepositAmountError(depositAmount, depositTokenMeta?.decimals);
+  const depositPrecisionUnknown =
+    showDepositModal && !isResolvingDepositTokenMeta && !depositTokenMeta;
   const showDepositAmountError = Boolean(depositAmountError) && (depositAttempted || depositAmount.trim() !== "");
 
   const onConfirmDeposit = () => {
-    if (depositAmountError) {
+    if (depositAmountError || depositPrecisionUnknown) {
       setDepositAttempted(true);
       depositAmountInputRef.current?.focus();
       return;
@@ -1092,11 +1119,14 @@ export function SplitApp({
 
   const runDeposit = async () => {
     if (!fetchedProject || !wallet.address || !depositAmount) return;
+    // Refuse to prepare a transaction while the token's precision is
+    // unverified (#1851) — never silently fall back to 7 decimals.
+    if (!depositTokenMeta) return;
     setIsDepositing(true);
     const telemetry = trackSplitLifecycle("deposit", { projectId: fetchedProject.projectId });
     let submitted: UnconfirmedSubmission | null = null;
     try {
-      const amountInStroops = stroopsToSafeNumber(parseTokenAmount(depositAmount));
+      const amountInStroops = stroopsToSafeNumber(parseTokenAmount(depositAmount, depositTokenMeta.decimals));
       const { xdr, metadata } = await buildDepositXdr(
         fetchedProject.projectId,
         wallet.address,
@@ -1141,6 +1171,67 @@ export function SplitApp({
       notify.error(message);
     } finally {
       setIsDepositing(false);
+    }
+  };
+
+  const onClaim = () => submissionGuard.run("claim", runClaim);
+
+  // Self-service pull payout (#1847): a collaborator withdraws their own
+  // proportional share of the current project balance. `claimer` is always
+  // the connected wallet's own address — submitted through the wallet's own
+  // signature, never a caller-supplied address.
+  const runClaim = async () => {
+    if (!fetchedProject || !wallet.address || !isCollaborator) return;
+    setIsClaiming(true);
+    const telemetry = trackSplitLifecycle("claim", { projectId: fetchedProject.projectId });
+    let submitted: UnconfirmedSubmission | null = null;
+    try {
+      const { xdr, metadata } = await buildClaimXdr(fetchedProject.projectId, wallet.address);
+      const signedTxXdr = await signWithWallet(xdr, metadata.networkPassphrase);
+      const server = createSorobanRpcServer();
+      const transaction = new Transaction(signedTxXdr, metadata.networkPassphrase);
+
+      await submitSorobanTransactionAndPoll(server, transaction, {
+        afterSubmitted: (hash) => {
+          submitted = { hash, submittedAt: Date.now() };
+          telemetry.submitted(hash);
+          setTxHash(hash);
+          setReceipt({
+            hash,
+            lifecycle: "confirming",
+            action: "claim",
+            projectId: fetchedProject.projectId,
+          });
+        },
+      });
+
+      telemetry.succeeded();
+      setReceipt((prev) =>
+        prev?.action === "claim" && prev.hash ? { ...prev, lifecycle: "success" } : prev,
+      );
+      notify.success("Claim successful!");
+      refreshDependentViews("claim", { projectId: fetchedProject.projectId, account: wallet.address });
+      await onFetchProject();
+      // The project's own balance already refreshed above; also refresh this
+      // collaborator's cumulative claimed total so it isn't left stale.
+      try {
+        const info = await getClaimable(fetchedProject.projectId, wallet.address);
+        setUserEarnings((prev) => ({ ...prev, [fetchedProject.projectId]: String(info.claimed) }));
+      } catch {
+        setUserEarnings((prev) => ({ ...prev, [fetchedProject.projectId]: null }));
+      }
+    } catch (error) {
+      telemetry.failed(error);
+      blockIfUnconfirmed("claim", error, submitted);
+      const message = error instanceof Error ? error.message : "Claim failed.";
+      setReceipt((prev) =>
+        prev?.lifecycle === "confirming" && prev.action === "claim"
+          ? { ...prev, lifecycle: "failed", failureReason: message }
+          : prev,
+      );
+      notify.error(message);
+    } finally {
+      setIsClaiming(false);
     }
   };
 
@@ -1205,7 +1296,7 @@ export function SplitApp({
       const projects = await getAllSplits();
       setDashboardData(projects);
       if (wallet.connected && wallet.address) {
-        const earnings: Record<string, string> = {};
+        const earnings: Record<string, string | null> = {};
         await Promise.all(
           projects
             .filter(
@@ -1217,7 +1308,10 @@ export function SplitApp({
               try {
                 const info = await getClaimable(p.projectId, wallet.address!);
                 earnings[p.projectId] = String(info.claimed);
-              } catch (e) {}
+              } catch {
+                // Unknown, not zero: a failed read must never render as "0 claimed" (#1848).
+                earnings[p.projectId] = null;
+              }
             }),
         );
         setUserEarnings(earnings);
@@ -1373,6 +1467,31 @@ export function SplitApp({
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
   }, [showLockModal, showDepositModal]);
+
+  // Resolve the deposit token's verified precision whenever the deposit
+  // modal opens (#1851). Never defaults to 7 decimals for a token that
+  // isn't the confirmed native asset — `depositTokenMeta` stays `null`
+  // (unknown) until a real read succeeds, and the deposit stays blocked.
+  useEffect(() => {
+    if (!showDepositModal || !fetchedProject) {
+      setDepositTokenMeta(null);
+      setIsResolvingDepositTokenMeta(false);
+      return;
+    }
+    let cancelled = false;
+    setDepositTokenMeta(null);
+    setIsResolvingDepositTokenMeta(true);
+    resolveTokenMetadata(fetchedProject.token)
+      .then((meta) => {
+        if (!cancelled) setDepositTokenMeta(meta);
+      })
+      .finally(() => {
+        if (!cancelled) setIsResolvingDepositTokenMeta(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showDepositModal, fetchedProject?.token]);
 
   return (
     <main className="min-h-screen px-4 pb-16 pt-6 sm:px-6">
@@ -1609,6 +1728,9 @@ export function SplitApp({
             isProjectStale={isProjectStale}
             setShowDistributeModal={setShowDistributeModal}
             setShowDepositModal={setShowDepositModal}
+            isCollaborator={isCollaborator}
+            onClaim={onClaim}
+            isClaiming={isClaiming}
             adminStatus={adminStatus}
             receipt={receipt}
             getExplorerUrl={getExplorerUrl}
@@ -1966,6 +2088,15 @@ export function SplitApp({
                     {depositAmountError}
                   </p>
                 )}
+                {isResolvingDepositTokenMeta && (
+                  <p className="text-xs font-medium text-muted">Verifying token precision…</p>
+                )}
+                {depositPrecisionUnknown && (
+                  <p role="alert" className="text-xs font-medium text-red-400">
+                    Could not verify this token&apos;s decimal precision. Deposits are blocked
+                    until it can be confirmed on-chain.
+                  </p>
+                )}
               </div>
               <div className="rounded-2xl border border-blue-400/40 bg-blue-500/10 p-4">
                 <p className="text-xs font-bold uppercase tracking-widest text-blue-300">Deposit Summary</p>
@@ -1994,7 +2125,12 @@ export function SplitApp({
                 disabled={sorobanSplitFlowBusy || submissionGuard.isBlocked("deposit")}
                 // Focusable while the amount is invalid, so pressing it can
                 // explain why (#1267); truly disabled while busy (#1266).
-                aria-disabled={Boolean(depositAmountError) || sorobanSplitFlowBusy || submissionGuard.isBlocked("deposit")}
+                aria-disabled={
+                  Boolean(depositAmountError) ||
+                  depositPrecisionUnknown ||
+                  sorobanSplitFlowBusy ||
+                  submissionGuard.isBlocked("deposit")
+                }
                 aria-busy={submissionGuard.inFlight.has("deposit")}
                 className="premium-button w-full rounded-2xl bg-blue-500 py-5 text-xs font-black uppercase tracking-[0.3em] text-white disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
               >
