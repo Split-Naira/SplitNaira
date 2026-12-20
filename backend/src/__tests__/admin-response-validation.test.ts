@@ -83,6 +83,7 @@ vi.mock("../services/database.js", () => ({
     getRepository: vi.fn(() => ({
       create: vi.fn((x) => x),
       save: vi.fn().mockResolvedValue({}),
+      findOne: vi.fn().mockResolvedValue(null),
     })),
   })),
   initDatabase: vi.fn().mockResolvedValue(undefined),
@@ -109,6 +110,8 @@ vi.mock("../services/PayoutHistoryService.js", () => ({
 
 import { splitsRouter } from "../routes/splits.js";
 import { opsRouter } from "../routes/ops.js";
+import { getLedgerLag } from "../services/EventListenerService.js";
+import { signToken } from "../services/jwt.js";
 import { requestIdMiddleware } from "../middleware/request-id.js";
 import { errorHandler, notFoundHandler } from "../middleware/error.js";
 import {
@@ -354,9 +357,22 @@ describe("Admin Route Response Validation Coverage", () => {
     });
 
     it("POST /ops/backfill validates against OpsBackfillResponseSchema", async () => {
+      process.env.OPS_OPERATOR_GRANTS = `${VALID_ADMIN}:ops:backfill`;
+      vi.mocked(getLedgerLag).mockReturnValueOnce({
+        latestLedger: 2500,
+        lastProcessedLedger: 2400,
+        lag: 100,
+        oldestPendingLedger: 2401,
+        catchUpProgress: 0.96,
+        observedAt: "2026-08-26T18:00:00.000Z",
+      });
       const app = createTestApp();
-      const res = await request(app).post("/ops/backfill").send({ fromLedger: 1000 });
+      const res = await request(app)
+        .post("/ops/backfill")
+        .set("Authorization", `Bearer ${signToken(VALID_ADMIN)}`)
+        .send({ fromLedger: 1000 });
 
+      delete process.env.OPS_OPERATOR_GRANTS;
       expect(res.status).toBe(200);
       const parsed = OpsBackfillResponseSchema.safeParse(res.body);
       expect(parsed.success).toBe(true);

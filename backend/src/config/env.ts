@@ -101,6 +101,16 @@ const backendEnvSchema = z.object({
     .optional()
     .default("true"),
 
+  // Issue #1783: operator authorization grants and bounded backfill range.
+  OPS_OPERATOR_GRANTS: z.string().optional(),
+  OPS_BACKFILL_MAX_LEDGER_WINDOW: z
+    .string()
+    .optional()
+    .refine(
+      (val) => val === undefined || val.trim() === "" || (Number.isInteger(Number(val)) && Number(val) > 0),
+      "OPS_BACKFILL_MAX_LEDGER_WINDOW must be a positive integer",
+    ),
+
   // Email-flow token signing (#1736) and delivery provider selection (#1735).
   EMAIL_TOKEN_SECRET: z.string().optional(),
   EMAIL_TOKEN_SECRET_PREVIOUS: z.string().optional(),
@@ -399,6 +409,8 @@ export function printEnvDiagnostics(): void {
     { key: "SENTRY_ENVIRONMENT", required: false },
     { key: "PAYMENTS_ADMIN_API_KEY", required: false },
     { key: "PAYMENTS_ADMIN_WRITE_ENABLED", required: false },
+    { key: "OPS_OPERATOR_GRANTS", required: false },
+    { key: "OPS_BACKFILL_MAX_LEDGER_WINDOW", required: false },
     { key: "EMAIL_TOKEN_SECRET", required: false },
     { key: "EMAIL_TOKEN_SECRET_PREVIOUS", required: false },
     { key: "EMAIL_PROVIDER", required: false },

@@ -106,10 +106,12 @@ Payout failure reported or detected
 
 1. **Disable admin writes** if double-spend risk exists.
 2. **Check contract pause status** — if paused by accident, invoke `unpause_distributions`.
-3. **Run event backfill** to catch up missed ledger events:
+3. **Run event backfill** to catch up missed ledger events. Use an operator wallet JWT granted `ops:backfill` via `OPS_OPERATOR_GRANTS`; `fromLedger` must be inside the bounded lookback window:
    ```bash
-   POST /ops/backfill
-   { "fromLedger": <LAST_KNOWN_GOOD_LEDGER> }
+   curl -X POST "$API_URL/ops/backfill" \
+     -H "Authorization: Bearer $OPERATOR_JWT" \
+     -H "Content-Type: application/json" \
+     -d '{ "fromLedger": <LAST_KNOWN_GOOD_LEDGER> }'
    ```
 4. **Retry payout** after confirming RPC health and contract state.
 5. **Communicate**: Status page updated if delay > 15 min; affected project users notified.

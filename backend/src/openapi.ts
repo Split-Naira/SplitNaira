@@ -2261,15 +2261,24 @@ registry.registerPath({
   method: "post",
   path: "/ops/backfill",
   summary: "Trigger event history backfill",
-  description: "Backfills missed ledger events starting from a given ledger sequence.",
+  description:
+    "Backfills missed ledger events starting from a bounded ledger sequence. " +
+    "Requires a wallet JWT whose address is granted the `ops:backfill` operator permission.",
   tags: ["Operations"],
+  security: [{ bearerAuth: [] }],
   request: {
     body: {
       content: {
         "application/json": {
-          schema: z.object({
-            fromLedger: z.number().int().optional().describe("Starting ledger sequence number"),
-          }),
+          schema: z
+            .object({
+              fromLedger: z
+                .number()
+                .int()
+                .min(1)
+                .describe("Starting ledger sequence number within the configured lookback window"),
+            })
+            .strict(),
         },
       },
     },
@@ -2279,7 +2288,14 @@ registry.registerPath({
       description: "Backfill outcome",
       content: { "application/json": { schema: OpsBackfillResponseSchema } },
     },
-    ...standardErrorResponses({ serverError: true }),
+    ...standardErrorResponses({
+      badRequest: true,
+      unauthorized: true,
+      forbidden: true,
+      rateLimited: true,
+      unavailable: true,
+      serverError: true,
+    }),
   },
 });
 

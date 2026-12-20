@@ -212,11 +212,14 @@ Once paused, all `distribute`, `batch_distribute`, and `claim` calls will revert
 Before re-enabling admin writes or unpausing contract distributions:
 
 1. Confirm RPC endpoints and event listener indexing have fully caught up (`GET /ops/status`).
-2. Run database event backfill if events were missed:
+2. Run database event backfill if events were missed. The caller needs a wallet JWT whose address is granted `ops:backfill` in `OPS_OPERATOR_GRANTS`, and `fromLedger` must be within `OPS_BACKFILL_MAX_LEDGER_WINDOW` ledgers of the latest observed ledger:
    ```bash
-   POST /ops/backfill
-   { "fromLedger": <LAST_KNOWN_GOOD_LEDGER> }
+   curl -X POST "$API_URL/ops/backfill" \
+     -H "Authorization: Bearer $OPERATOR_JWT" \
+     -H "Content-Type: application/json" \
+     -d '{ "fromLedger": <LAST_KNOWN_GOOD_LEDGER> }'
    ```
+   The request is audited in `audit_log` with actor, outcome, and `fromLedger`. Missing or invalid operator configuration returns `503` (fail closed).
 3. Re-enable backend admin writes (`PAYMENTS_ADMIN_WRITE_ENABLED=true`).
 4. Invoke `unpause_distributions(admin)` on the smart contract.
 5. Confirm `/health/ready` returns `200 OK`.

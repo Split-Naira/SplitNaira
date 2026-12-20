@@ -633,11 +633,13 @@ paths:
           in: query
         - schema:
             type: string
+            maxLength: 200
           required: false
           name: search
           in: query
         - schema:
             type: string
+            maxLength: 32
           required: false
           name: type
           in: query
@@ -4976,9 +4978,13 @@ paths:
   /ops/backfill:
     post:
       summary: Trigger event history backfill
-      description: Backfills missed ledger events starting from a given ledger sequence.
+      description: Backfills missed ledger events starting from a bounded ledger
+        sequence. Requires a wallet JWT whose address is granted the
+        `ops:backfill` operator permission.
       tags:
         - Operations
+      security:
+        - bearerAuth: []
       requestBody:
         content:
           application/json:
@@ -4987,7 +4993,12 @@ paths:
               properties:
                 fromLedger:
                   type: integer
-                  description: Starting ledger sequence number
+                  minimum: 1
+                  description: Starting ledger sequence number within the configured lookback
+                    window
+              required:
+                - fromLedger
+              additionalProperties: false
       responses:
         "200":
           description: Backfill outcome
@@ -4995,6 +5006,42 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OpsBackfillResponse"
+        "400":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: UNAUTHORIZED
+                message: Missing or invalid bearer token / admin API key.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "403":
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: FORBIDDEN
+                message: You do not have permission to perform this action.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "429":
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: RATE_LIMIT_EXCEEDED
+                message: Too many requests. Please retry after the rate limit window.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
         "500":
           description: Internal server error
           content:
@@ -5004,6 +5051,16 @@ paths:
               example:
                 error: INTERNAL_ERROR
                 message: An unexpected error occurred. Please try again later.
+                requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
+        "503":
+          description: Service temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+              example:
+                error: SERVICE_UNAVAILABLE
+                message: The service is temporarily unavailable. Please try again shortly.
                 requestId: b6f1a2d4-8c3e-4a1b-9f2e-6d5c7a8b9c0d
   /:
     get:

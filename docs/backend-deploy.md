@@ -85,6 +85,8 @@ The command reads `DATABASE_URL` plus the same Stellar environment variables use
 |---|---|---|
 | `PAYMENTS_ADMIN_API_KEY` | Production: **Yes** | Shared secret required in the `x-admin-api-key` header for all `/splits/admin/*` requests |
 | `PAYMENTS_ADMIN_WRITE_ENABLED` | No (`true` by default) | Emergency switch for admin write routes such as pause/unpause, allowlist changes, and unallocated-withdrawal XDR generation |
+| `OPS_OPERATOR_GRANTS` | Required for `POST /ops/backfill` | Comma-separated `<wallet>:<permission>` grants. Backfill requires `ops:backfill`, e.g. `G...:ops:backfill`. Missing or malformed configuration fails closed with 503 |
+| `OPS_BACKFILL_MAX_LEDGER_WINDOW` | No (`2000`) | Maximum number of ledgers `fromLedger` may look back from the latest observed ledger |
 
 Recommended production configuration:
 
