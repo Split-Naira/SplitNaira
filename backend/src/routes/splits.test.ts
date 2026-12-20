@@ -26,6 +26,7 @@ vi.mock("../services/project-expiration.js", () => ({
   assertProjectNotExpired: vi.fn().mockResolvedValue(undefined),
   getProjectExpiration: vi.fn().mockResolvedValue(undefined),
   recordSplitCreated: vi.fn().mockResolvedValue(undefined),
+  recordSplitCreationIntent: vi.fn().mockResolvedValue(undefined),
   configureProjectExpiration: vi.fn().mockResolvedValue({ expiresAt: null }),
 }));
 

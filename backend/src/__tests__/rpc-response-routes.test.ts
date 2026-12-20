@@ -52,6 +52,7 @@ vi.mock("../services/project-expiration.js", () => ({
   getProjectExpiration: vi.fn(async () => null),
   configureProjectExpiration: vi.fn(),
   recordSplitCreated: vi.fn(),
+  recordSplitCreationIntent: vi.fn(),
 }));
 
 vi.mock("../services/logger.js", () => ({

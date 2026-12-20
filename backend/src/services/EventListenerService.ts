@@ -6,6 +6,10 @@ import { ServiceState } from "../entities/ServiceState.js";
 import { logger } from "./logger.js";
 import { scValToNative } from "@stellar/stellar-sdk";
 import { fetchProjectById } from "./splits.service.js";
+import {
+  isConfirmedMutationEvent,
+  recordConfirmedProjectMutation,
+} from "./project-mutation-confirmation.js";
 import { publishSseEvent } from "./SseEventBus.js";
 import { getEventBus, TRANSACTION_CONFIRMED } from "./EventBus.js";
 import { RpcResponseValidationError } from "../lib/errors.js";
@@ -534,6 +538,56 @@ export async function pollEvents() {
         });
 
         const eventName = topics[0] || "";
+
+        // Project lifecycle mutations: write authoritative history only now
+        // that the contract event is on the ledger. Idempotent per txHash, and
+        // a failure throws so the cursor does not move past this event.
+        if (isConfirmedMutationEvent(eventName)) {
+          if ((event as { inSuccessfulContractCall?: boolean }).inSuccessfulContractCall === false) {
+            continue;
+          }
+          const method = `getEvents:${eventName}`;
+          if (readEventContractId(event.contractId) !== config.contractId) {
+            throw rpcResponseValidationError(method, [
+              { path: "contractId", message: "does not match the configured contract" },
+            ]);
+          }
+          const mutationProjectId = contractSymbolSchema.safeParse(topics[1]);
+          if (!mutationProjectId.success) {
+            throw rpcResponseValidationError(method, [
+              { path: "topic.1", message: "must be a project ID symbol" },
+            ]);
+          }
+          let eventOwner: string | undefined;
+          if (eventName === "project_created") {
+            try {
+              const value = scValToNative(event.value);
+              if (typeof value === "string") eventOwner = value;
+            } catch {
+              eventOwner = undefined;
+            }
+          }
+          await recordConfirmedProjectMutation(
+            {
+              eventName,
+              projectId: mutationProjectId.data,
+              txHash: event.txHash,
+              ledger: event.ledger,
+              ledgerClosedAt: event.ledgerClosedAt,
+              ...(eventOwner ? { eventOwner } : {}),
+            },
+            {
+              contractId: config.contractId,
+              networkPassphrase: config.networkPassphrase,
+              getTransaction: (hash) =>
+                executeWithRetry(() => server.getTransaction(hash), {
+                  operation: "getTransaction:projectMutation",
+                }),
+            }
+          );
+          continue;
+        }
+
         if (
           eventName !== "payment_sent" &&
           eventName !== "collaborator_claimed" &&
