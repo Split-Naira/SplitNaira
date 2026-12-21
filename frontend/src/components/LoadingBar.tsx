@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useEffect, useSyncExternalStore } from "react";
@@ -10,56 +11,92 @@ export interface LoadingBarFlags {
   isFetchingProject: boolean;
 }
 
-const defaultFlags: LoadingBarFlags = {
+const DEFAULT_FLAGS: LoadingBarFlags = {
   isLoadingDashboard: false,
   isLoadingProjectsList: false,
   isFetchingProject: false,
 };
 
-let currentFlags: LoadingBarFlags = defaultFlags;
+let currentFlags = DEFAULT_FLAGS;
+
 const listeners = new Set<() => void>();
 
-function emit() {
+/**
+ * Notifies all subscribers when loading flags change.
+ */
+function emitChange() {
   listeners.forEach((listener) => listener());
 }
 
-export function reportLoadingFlags(flags: LoadingBarFlags) {
+/**
+ * Updates the global loading state.
+ */
+export function reportLoadingFlags(flags: LoadingBarFlags): void {
   currentFlags = flags;
-  emit();
+  emitChange();
 }
 
-function subscribe(listener: () => void) {
+/**
+ * Registers a subscriber to loading state changes.
+ */
+function subscribe(listener: () => void): () => void {
   listeners.add(listener);
+
   return () => {
     listeners.delete(listener);
   };
 }
 
-function getSnapshot() {
+/**
+ * Returns the current loading state snapshot.
+ */
+function getSnapshot(): LoadingBarFlags {
   return currentFlags;
 }
 
-function getServerSnapshot() {
-  return defaultFlags;
+/**
+ * Provides a stable default snapshot during server rendering.
+ */
+function getServerSnapshot(): LoadingBarFlags {
+  return DEFAULT_FLAGS;
 }
 
-function isAnyLoading(flags: LoadingBarFlags) {
-  return flags.isLoadingDashboard || flags.isLoadingProjectsList || flags.isFetchingProject;
+/**
+ * Determines whether any tracked operation is loading.
+ */
+function isAnyLoading({
+  isLoadingDashboard,
+  isLoadingProjectsList,
+  isFetchingProject,
+}: LoadingBarFlags): boolean {
+  return (
+    isLoadingDashboard ||
+    isLoadingProjectsList ||
+    isFetchingProject
+  );
 }
 
-NProgress.configure({ showSpinner: false, trickleSpeed: 200 });
+NProgress.configure({
+  showSpinner: false,
+  trickleSpeed: 200,
+});
 
 export function LoadingBar() {
-  const flags = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-  const loading = isAnyLoading(flags);
+  const flags = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    getServerSnapshot,
+  );
+
+  const isLoading = isAnyLoading(flags);
 
   useEffect(() => {
-    if (loading) {
+    if (isLoading) {
       NProgress.start();
     } else {
       NProgress.done();
     }
-  }, [loading]);
+  }, [isLoading]);
 
   return (
     <style>{`
