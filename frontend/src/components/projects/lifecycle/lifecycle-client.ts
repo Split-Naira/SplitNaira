@@ -1,8 +1,10 @@
+
 import { ApiClient, ApiError } from "@/lib/api-client";
 
 /**
- * The subset of ApiClient the lifecycle panels use. Panels take it as a prop
- * so tests can inject a fake without stubbing `fetch`.
+ * The subset of ApiClient used by lifecycle panels.
+ * Panels receive it as a prop so tests can inject a fake
+ * client without stubbing `fetch`.
  */
 export type LifecycleClient = Pick<
   ApiClient,
@@ -18,24 +20,48 @@ export type LifecycleClient = Pick<
 let sharedClient: LifecycleClient | null = null;
 
 export function getDefaultLifecycleClient(): LifecycleClient {
-  sharedClient ??= new ApiClient();
+  if (!sharedClient) {
+    sharedClient = new ApiClient();
+  }
+
   return sharedClient;
 }
 
-/** Maps a request failure to a short, user-facing message. */
-export function describeLifecycleError(error: unknown, fallback: string): string {
+/**
+ * Maps request failures to short, user-facing messages.
+ */
+export function describeLifecycleError(
+  error: unknown,
+  fallback: string,
+): string {
   if (error instanceof ApiError) {
-    if (error.status === 401 || error.status === 403) {
-      return "You are not authorized to perform this action on this project.";
+    switch (error.status) {
+      case 401:
+      case 403:
+        return "You are not authorized to perform this action on this project.";
+
+      case 404:
+        return "This project could not be found.";
+
+      case 503:
+        return error.message || "This information is temporarily unavailable.";
+
+      default:
+        return error.message || fallback;
     }
-    if (error.status === 404) return "This project could not be found.";
-    if (error.status === 503) return error.message || "This information is temporarily unavailable.";
-    return error.message || fallback;
   }
-  if (error instanceof Error && error.message) return error.message;
+
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+
   return fallback;
 }
 
 export function shortAddress(address: string): string {
-  return address.length > 12 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address;
+  if (address.length <= 12) {
+    return address;
+  }
+
+  return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
