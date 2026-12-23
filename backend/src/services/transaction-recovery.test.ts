@@ -508,33 +508,45 @@ describe("verifyPayoutAuditTrail", () => {
     expect(verifyPayoutAuditTrail([row(null, "pending")], "pending").complete).toBe(true);
   });
 
-  it("flags a missing registration row", () => {
-    const report = verifyPayoutAuditTrail([row("pending", "completed")], "completed");
-    expect(report.complete).toBe(false);
-    expect(report.problems[0]).toContain("starts at pending but trail was at null");
-    expect(verifyPayoutAuditTrail([], "pending").problems).toEqual([
-      "trail is empty: registration row missing",
-    ]);
-  });
+ it("flags a missing registration row", () => {
+  const report = verifyPayoutAuditTrail([row("pending", "completed")], "completed");
 
-  it("flags a gap between consecutive transitions", () => {
-    const report = verifyPayoutAuditTrail(
-      [row(null, "pending"), row("failed", "completed")],
-      "completed",
-    );
-    expect(report.problems).toEqual(["row 1: starts at failed but trail was at pending"]);
-  });
+  expect(report.complete).toBe(false);
+  expect(report.problems[0]).toContain("starts at pending but trail was at null");
 
-  it("flags a terminal-state regression and a trail that disagrees with the record", () => {
-    const report = verifyPayoutAuditTrail(
-      [row(null, "pending"), row("pending", "completed"), row("completed", "failed")],
-      "completed",
-    );
-    expect(report.problems).toEqual([
-      "row 2: completed -> failed is not an allowed transition",
-      "trail ends at failed but attempt is completed",
-    ]);
-  });
+  const emptyTrailReport = verifyPayoutAuditTrail([], "pending");
+
+  expect(emptyTrailReport.problems).toEqual([
+    "trail is empty: registration row missing",
+  ]);
+});
+
+it("flags gaps between consecutive transitions", () => {
+  const report = verifyPayoutAuditTrail(
+    [row(null, "pending"), row("failed", "completed")],
+    "completed",
+  );
+
+  expect(report.problems).toEqual([
+    "row 1: starts at failed but trail was at pending",
+  ]);
+});
+
+it("flags terminal-state regressions and record inconsistencies", () => {
+  const report = verifyPayoutAuditTrail(
+    [
+      row(null, "pending"),
+      row("pending", "completed"),
+      row("completed", "failed"),
+    ],
+    "completed",
+  );
+
+  expect(report.problems).toEqual([
+    "row 2: completed -> failed is not an allowed transition",
+    "trail ends at failed but attempt is completed",
+  ]);
+});
 
   it("flags self-loops, repeated registration and missing correlation ids", () => {
     const report = verifyPayoutAuditTrail(
