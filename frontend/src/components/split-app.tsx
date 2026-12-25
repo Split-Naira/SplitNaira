@@ -1,16 +1,23 @@
+
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { reportLoadingFlags, type LoadingBarFlags } from "./LoadingBar";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslations } from "next-intl";
 
+import { reportLoadingFlags, type LoadingBarFlags } from "./LoadingBar";
 import { SplitApp as SplitAppLegacy } from "./split-app-legacy";
 import { useFocusTrap } from "./useFocusTrap";
 import useLockBodyScroll from "./useLockBodyScroll";
 import { useMaintenanceStatus } from "@/hooks/useMaintenanceStatus";
+import { useConnectionStatus } from "@/hooks/useConnectionStatus";
 import { MaintenanceBanner } from "./MaintenanceBanner";
 import { ConnectionStatusBanner } from "./ConnectionStatusBanner";
-import { useConnectionStatus } from "@/hooks/useConnectionStatus";
 
 const MODAL_SELECTORS = [
   "[role='dialog'][aria-modal='true']",
@@ -19,8 +26,9 @@ const MODAL_SELECTORS = [
 ].join(", ");
 
 function isVisible(element: HTMLElement) {
-  const style = window.getComputedStyle(element);
-  return style.display !== "none" && style.visibility !== "hidden";
+  const { display, visibility } = window.getComputedStyle(element);
+
+  return display !== "none" && visibility !== "hidden";
 }
 
 function normalizeText(value: string | null) {
@@ -33,11 +41,14 @@ export function SplitApp() {
   const activeModalRef = useRef<HTMLElement | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  // Single poll site for backend maintenance/degraded status (#934). The
-  // result is threaded down to SplitAppLegacy via a prop rather than having
-  // individual components poll independently.
-  const { status: maintenanceStatus, isWriteDisabled, message: maintenanceMessage } =
-    useMaintenanceStatus();
+  // Poll backend maintenance/degraded status from a single location (#934).
+  // Pass the result to SplitAppLegacy to avoid independent polling.
+  const {
+    status: maintenanceStatus,
+    isWriteDisabled,
+    message: maintenanceMessage,
+  } = useMaintenanceStatus();
+
   const connectionStatus = useConnectionStatus();
 
   const copy = useMemo(
@@ -94,24 +105,41 @@ export function SplitApp() {
 
     const applyTranslations = () => {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+
       let node = walker.nextNode();
+
       while (node) {
         const source = normalizeText(node.nodeValue);
         const translated = copy.get(source);
+
         if (translated && node.nodeValue !== translated) {
           node.nodeValue = node.nodeValue?.replace(source, translated) ?? translated;
         }
+
         node = walker.nextNode();
       }
     };
 
     const updateActiveModal = () => {
-      const modal = Array.from(root.querySelectorAll<HTMLElement>(MODAL_SELECTORS)).find(isVisible) ?? null;
+      const modal =
+        Array.from(root.querySelectorAll<HTMLElement>(MODAL_SELECTORS)).find(
+          isVisible,
+        ) ?? null;
+
       if (modal) {
-        if (!modal.hasAttribute("role")) modal.setAttribute("role", "dialog");
-        if (!modal.hasAttribute("aria-modal")) modal.setAttribute("aria-modal", "true");
-        if (!modal.hasAttribute("tabindex")) modal.setAttribute("tabindex", "-1");
+        if (!modal.hasAttribute("role")) {
+          modal.setAttribute("role", "dialog");
+        }
+
+        if (!modal.hasAttribute("aria-modal")) {
+          modal.setAttribute("aria-modal", "true");
+        }
+
+        if (!modal.hasAttribute("tabindex")) {
+          modal.setAttribute("tabindex", "-1");
+        }
       }
+
       activeModalRef.current = modal;
       setIsModalOpen(Boolean(modal));
     };
@@ -123,6 +151,7 @@ export function SplitApp() {
       applyTranslations();
       updateActiveModal();
     });
+
     observer.observe(root, {
       attributes: true,
       childList: true,
@@ -137,27 +166,35 @@ export function SplitApp() {
 
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || !activeModalRef.current) return;
-      const cancelButton = Array.from(activeModalRef.current.querySelectorAll<HTMLButtonElement>("button")).find(
-        (button) => /cancel|annuler/i.test(button.textContent ?? ""),
-      );
-      if (cancelButton) {
-        event.preventDefault();
-        cancelButton.click();
-      }
+
+      const cancelButton = Array.from(
+        activeModalRef.current.querySelectorAll<HTMLButtonElement>("button"),
+      ).find((button) => /cancel|annuler/i.test(button.textContent ?? ""));
+
+      if (!cancelButton) return;
+
+      event.preventDefault();
+      cancelButton.click();
     };
 
     document.addEventListener("keydown", handleEscape);
+
     return () => document.removeEventListener("keydown", handleEscape);
   }, [isModalOpen]);
 
   return (
     <div ref={rootRef}>
-      <ConnectionStatusBanner status={connectionStatus} className="mx-auto mb-6 w-full max-w-4xl" />
+      <ConnectionStatusBanner
+        status={connectionStatus}
+        className="mx-auto mb-6 w-full max-w-4xl"
+      />
+
       <MaintenanceBanner
         status={maintenanceStatus}
         message={maintenanceMessage}
         className="mx-auto mb-6 w-full max-w-4xl"
       />
+
       <SplitAppLegacy
         onLoadingFlagsChange={onLoadingFlagsChange}
         isWriteDisabled={isWriteDisabled}
