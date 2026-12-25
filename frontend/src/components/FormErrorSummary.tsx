@@ -1,64 +1,83 @@
+
 "use client";
 
 import { forwardRef, useId } from "react";
 
 export interface FormErrorSummaryItem {
-  /** `id` of the field the error belongs to; the summary link focuses it. */
+  /** ID of the field associated with this error. */
   fieldId: string;
+  /** Validation message displayed in the summary. */
   message: string;
 }
 
 interface FormErrorSummaryProps {
+  /** Validation errors to display. */
   errors: FormErrorSummaryItem[];
+  /** Optional custom heading. */
   title?: string;
 }
 
+const getDefaultHeading = (count: number): string =>
+  `There ${count === 1 ? "is 1 problem" : `are ${count} problems`} with this form`;
+
+const focusErrorField = (
+  event: React.MouseEvent<HTMLAnchorElement>,
+  fieldId: string,
+) => {
+  const field = document.getElementById(fieldId);
+
+  if (!field) return;
+
+  event.preventDefault();
+  field.focus();
+  field.scrollIntoView?.({ block: "center" });
+};
+
 /**
- * Lists every validation error in a form, each linking to its field (#1267).
+ * Displays form validation errors with links to their corresponding fields.
  *
- * The parent moves focus here after a failed submit with more than one
- * error. The container is focusable (`tabIndex={-1}`) and labelled by its
- * heading, so screen readers announce "There are N problems…" on focus, and
- * each link moves focus straight to the field to fix.
+ * The parent can move focus to this summary after an unsuccessful submission.
+ * Each error link focuses and scrolls to its associated form field.
  */
-export const FormErrorSummary = forwardRef<HTMLDivElement, FormErrorSummaryProps>(
-  function FormErrorSummary({ errors, title }, ref) {
-    const headingId = useId();
-    if (errors.length === 0) return null;
+export const FormErrorSummary = forwardRef<
+  HTMLDivElement,
+  FormErrorSummaryProps
+>(function FormErrorSummary({ errors, title }, ref) {
+  const headingId = useId();
 
-    const heading = title ?? `There ${errors.length === 1 ? "is 1 problem" : `are ${errors.length} problems`} with this form`;
+  if (errors.length === 0) {
+    return null;
+  }
 
-    return (
-      <div
-        ref={ref}
-        tabIndex={-1}
-        aria-labelledby={headingId}
-        data-testid="form-error-summary"
-        className="rounded-2xl border border-red-500/40 bg-red-500/10 p-5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-      >
-        <h2 id={headingId} className="font-semibold text-red-300">
-          {heading}
-        </h2>
-        <ul className="mt-3 list-disc space-y-1 pl-5">
-          {errors.map((error) => (
-            <li key={`${error.fieldId}:${error.message}`}>
-              <a
-                href={`#${error.fieldId}`}
-                onClick={(event) => {
-                  const field = document.getElementById(error.fieldId);
-                  if (!field) return;
-                  event.preventDefault();
-                  field.focus();
-                  field.scrollIntoView?.({ block: "center" });
-                }}
-                className="text-red-200 underline underline-offset-2 hover:text-red-100"
-              >
-                {error.message}
-              </a>
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  },
-);
+  const heading = title ?? getDefaultHeading(errors.length);
+
+  return (
+    <div
+      ref={ref}
+      tabIndex={-1}
+      aria-labelledby={headingId}
+      data-testid="form-error-summary"
+      className="rounded-2xl border border-red-500/40 bg-red-500/10 p-5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+    >
+      <h2 id={headingId} className="font-semibold text-red-300">
+        {heading}
+      </h2>
+
+      <ul className="mt-3 list-disc space-y-1 pl-5">
+        {errors.map(({ fieldId, message }) => (
+          <li key={`${fieldId}:${message}`}>
+            <a
+              href={`#${encodeURIComponent(fieldId)}`}
+              onClick={(event) => focusErrorField(event, fieldId)}
+              className="text-red-200 underline underline-offset-2 hover:text-red-100"
+            >
+              {message}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+});
+
+FormErrorSummary.displayName = "FormErrorSummary";
